@@ -94,6 +94,56 @@ w.eval("AppState.jobSearchTerm='zzz'; renderJobList();");
 check('no match shows empty state', !!d.querySelector('#jobListContainer .empty'), true);
 w.eval("AppState.jobSearchTerm=''; renderJobList();");
 
+console.log('\njob list: Completed reads the Work Order sheet');
+{
+  // The sheet's primary column is titled "Work Order ID", not "Primary".
+  const COLS = [
+    { id: 1, title: 'Work Order ID', primary: true }, { id: 2, title: 'Work Order Type' },
+    { id: 3, title: 'Complete' }, { id: 4, title: 'Project & Zone Number' }, { id: 99, title: 'Something Else' }];
+  const row = (id, wo, type, status, zone) => ({ id, cells: [
+    { columnId: 1, value: wo }, { columnId: 2, value: type }, { columnId: 3, value: status }, { columnId: 4, value: zone }] });
+  const sheetCalls = [];
+  const before = w.fetch;
+  w.eval("window.__seedJobs = AppState.jobs");
+  w.fetch = async (url) => {
+    url = String(url);
+    const json = body => ({ ok: true, json: async () => body, text: async () => JSON.stringify(body) });
+    if(url.includes('/sheets/8417646009601924')){
+      sheetCalls.push(url);
+      if(url.includes('/columns')) return json({ data: COLS });
+      return json({ totalRowCount: 4, rows: [
+        row(11, 'W-14100', 'Structural', 'Complete', 'OLD ZONE'),
+        row(12, 'W-14150', 'Structural', 'Complete', 'NEW ZONE'),
+        row(13, 'W-14160', 'FRAMECAD', 'Complete', 'FRAME ZONE'),
+        row(14, 'W-14170', 'Structural', 'Partially Complete', 'OPEN ZONE')] });
+    }
+    return json({ columns: [], rows: [] });
+  };
+  click(d.querySelector('#jobListTabs button[data-list="completed"]'));
+  await new Promise(r => setTimeout(r, 50));
+  check('only completed structural jobs, newest work order first',
+    [...d.querySelectorAll('.job-card .wo-id')].map(e => e.textContent), ['W-14150', 'W-14100']);
+  check('completed jobs get the green badge', d.querySelectorAll('.job-card .badge.complete').length, 2);
+  check('asks for only the job list columns, primary included',
+    new URL(sheetCalls.find(u => u.includes('columnIds'))).searchParams.get('columnIds'), '1,2,3,4');
+  check('completed rows carry the sheet id', w.eval("AppState.jobs[0].sheetId"), '8417646009601924');
+  click(d.querySelector('#jobListTabs button[data-list="scheduled"]'));
+  await new Promise(r => setTimeout(r, 50));
+  check('Scheduled goes back to the report', d.querySelector('#jobListTabs button.active').dataset.list, 'scheduled');
+  const n = sheetCalls.length;
+  click(d.querySelector('#jobListTabs button[data-list="completed"]'));
+  await new Promise(r => setTimeout(r, 50));
+  check('switching back uses the loaded list, no new download', [sheetCalls.length - n, d.querySelectorAll('.job-card').length], [0, 2]);
+  click(d.getElementById('btnRefreshJobs'));
+  await new Promise(r => setTimeout(r, 50));
+  check('Refresh downloads it again', sheetCalls.length > n, true);
+  w.fetch = before;
+  click(d.querySelector('#jobListTabs button[data-list="scheduled"]'));
+  await new Promise(r => setTimeout(r, 50));
+  // Later sections open jobs from the list seeded above.
+  w.eval("AppState.jobs = window.__seedJobs; AppState.listJobs = {}; renderJobList();");
+}
+
 /* ------------------------------------------------------- attachment filter */
 console.log('\nattachment filter');
 const kinds = w.eval(`JSON.stringify(classifyAttachments([

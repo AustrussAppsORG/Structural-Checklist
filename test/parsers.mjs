@@ -57,7 +57,7 @@ function loadParsers(){
   const fn = new Function(...Object.keys(ctx), code + `
     return { CONFIG, loadPdf, extractCutList, buildDrawingIndex,
              annotateCutListPdf, annotateDrawingsPdf, classifyAttachments, extractTags,
-             markupKeywords, parseMarkupKeywords };`);
+             markupKeywords, parseMarkupKeywords, checkKey };`);
   return fn(...Object.values(ctx));
 }
 
@@ -126,11 +126,18 @@ async function checkDrawings(file){
   pages.forEach(p => { if(!p.qty || p.qty < 1) fail('page ' + p.page + ': qty missing'); });
 
   if(wantAnnotate){
+    // Drawing counts are per check. Plates done everywhere, posts and beams
+    // part-done on every other page, fabrication only started on every third,
+    // so the output shows every stamp state.
     const counts = {};
-    pages.forEach((p, i) => { counts[p.key] = i % 3 === 0 ? Math.max(1, p.qty - 1) : p.qty; });
+    pages.forEach((p, i) => {
+      counts[api.checkKey('plates', p.key)] = p.qty;
+      if(i % 2 === 0) counts[api.checkKey('beams', p.key)] = Math.max(1, p.qty - 1);
+      if(i % 3 === 0) counts[api.checkKey('fab', p.key)] = 1;
+    });
     const out = path.join(OUT, path.basename(file, '.pdf') + '.annotated.pdf');
     fs.writeFileSync(out, await api.annotateDrawingsPdf(bytes(file), pages, counts));
-    console.log('  wrote ' + path.relative(ROOT, out));
+    console.log('  wrote ' + path.relative(ROOT, out) + ' (plates done, beams on even pages, fab started every third)');
   }
 }
 
@@ -180,7 +187,7 @@ for(const f of files){
   try{
     const src = bytes(path.join(SAMPLES, f));
     const pages = await api.buildDrawingIndex(await api.loadPdf(src.slice()));
-    const marked = await api.annotateDrawingsPdf(src.slice(), pages, { [pages[0].key]: 1 });
+    const marked = await api.annotateDrawingsPdf(src.slice(), pages, { [api.checkKey('fab', pages[0].key)]: 1 });
     const doc = await PDFLib.PDFDocument.load(marked);
     doc.setKeywords(api.markupKeywords({ sourceId: '123456', skipId: '789' }));
     const meta = await (await api.loadPdf(await doc.save())).getMetadata();

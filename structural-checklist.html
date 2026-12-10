@@ -208,6 +208,7 @@
   }
   .badge.not-started{background:#4A4744;color:#EDEAE5;}
   .badge.partial{background:var(--orange);color:#fff;}
+  .badge.complete{background:var(--good);color:#fff;}
 
   /* ---------- Report tab ---------- */
   #reportHeader{
@@ -588,6 +589,14 @@
   #tabbar button#tabFile .ic{font-size:20px;}
 
   /* ---------- Job search ---------- */
+  /* Which job list: same buttons as the Frame Ticker app. */
+  #jobListTabs{display:flex;gap:6px;margin-bottom:10px;}
+  #jobListTabs button{
+    flex:1;min-height:var(--tap);padding:0 6px;
+    border:2px solid var(--line);border-radius:12px;
+    background:var(--card);color:var(--text);font-size:15px;font-weight:700;
+  }
+  #jobListTabs button.active{background:var(--charcoal);border-color:var(--charcoal);color:#fff;}
   #jobSearchBar{display:flex;align-items:center;gap:8px;margin-bottom:12px;}
   #jobSearchInput{
     flex:1;min-height:var(--tap);
@@ -708,6 +717,10 @@
     <!-- ===================== JOB LIST SCREEN ===================== -->
     <div class="screen" id="screen-jobs">
       <div class="pad">
+        <div id="jobListTabs">
+          <button data-list="scheduled" class="active">Scheduled</button>
+          <button data-list="completed">Completed</button>
+        </div>
         <div id="jobSearchBar">
           <input type="text" id="jobSearchInput" placeholder="Search work order, zone, item type..." autocomplete="off">
           <button id="btnClearJobSearch">Clear</button>
@@ -855,6 +868,10 @@ const CONFIG = {
   // filter here, unlike the FRAMECAD app.
   REPORT_ID: '4428779186245508',
   WORK_ORDER_SHEET_ID: '8417646009601924',
+  // The Completed list reads the Work Order sheet itself (the report hides
+  // completed rows), and the sheet holds every type, so that list does filter
+  // by Work Order Type. The Scheduled list still doesn't need to.
+  JOB_TYPE: 'Structural',
   UPLOAD_CAP_BYTES: 30 * 1024 * 1024,
   // Auto-generated attachments the bay never works from. Detailer reports are
   // weight summaries; the guys check off from the drawings instead.
@@ -1084,14 +1101,46 @@ async function addIssue(fields){
 /* =========================================================================
    SMARTSHEET DATA HELPERS — columns matched by title, never by column ID.
    ========================================================================= */
-async function getWorkOrders(){
-  const data = await ssGet('/reports/' + CONFIG.REPORT_ID + '?pageSize=500');
+// The columns the job list reads, by title.
+const JOB_COLUMNS = ['Primary', 'Work Order Type', 'Complete', 'Project & Zone Number', 'Designer',
+  'Scheduled Start Date', 'Scheduled End Date', 'Target Delivery Date', 'Work Record URL',
+  'Types of Items', 'Finishes', 'Total Weight (kg)', 'No. of Structural Assemblies',
+  'No. of Fabrication Items', 'No. of Structural Drawings'];
+
+// Every row of the Work Order sheet, but only the job list's columns: it's
+// thousands of rows by ~150 columns, so asking for just these keeps the
+// download small. The sheet's primary column is titled "Work Order ID"; a
+// report shows it as "Primary", so it's matched by its primary flag and
+// renamed, never by its title or a hardcoded id.
+async function getSheetJobData(sheetId){
+  const cols = await ssGet('/sheets/' + sheetId + '/columns?includeAll=true');
+  const columns = (cols.data || [])
+    .map(c => c.primary ? Object.assign({}, c, { title: 'Primary' }) : c)
+    .filter(c => JOB_COLUMNS.includes(c.title));
+  const ids = columns.map(c => c.id).join(',');
+  const PAGE_SIZE = 500;
+  let rows = [];
+  for(let page = 1; page <= 50; page++){
+    const d = await ssGet('/sheets/' + sheetId + '?columnIds=' + ids + '&pageSize=' + PAGE_SIZE + '&page=' + page);
+    rows = rows.concat(d.rows || []);
+    if(!(d.rows || []).length || rows.length >= (d.totalRowCount || 0)) break;
+  }
+  return { columns, rows };
+}
+
+// Every structural work order in the schedule report, or (fromSheet) in the
+// Work Order sheet itself. Which statuses show is up to the list (JOB_LISTS).
+async function getWorkOrders(fromSheet){
+  const sheetId = CONFIG.WORK_ORDER_SHEET_ID;
+  const data = fromSheet ? await getSheetJobData(sheetId) : await ssGet('/reports/' + CONFIG.REPORT_ID + '?pageSize=500');
+  // A report's cells point at columns by virtualColumnId; a sheet's by columnId.
   const colByTitle = {};
-  data.columns.forEach(c => { colByTitle[c.title] = c.virtualId; });
+  (data.columns || []).forEach(c => { colByTitle[c.title] = fromSheet ? c.id : c.virtualId; });
+  const cellKey = fromSheet ? 'columnId' : 'virtualColumnId';
 
   function cellFor(row, title){
     const vid = colByTitle[title];
-    return (row.cells || []).find(c => c.virtualColumnId === vid);
+    return (row.cells || []).find(c => c[cellKey] === vid);
   }
   // Read `value` (raw), except for contact-list columns where displayValue
   // is the person's name and value is their email.
@@ -1104,9 +1153,11 @@ async function getWorkOrders(){
     return cell.displayValue || cell.value || '';
   }
 
-  const jobs = (data.rows || []).map(row => ({
+  let jobs = (data.rows || []).map(row => ({
     rowId: row.id,
-    sheetId: row.sheetId,
+    // Rows from a sheet don't carry their sheetId.
+    sheetId: row.sheetId || sheetId,
+    workOrderType: cellValue(cellFor(row, 'Work Order Type')) || '',
     workOrderId: cellValue(cellFor(row, 'Primary')) || '',
     zone: cellValue(cellFor(row, 'Project & Zone Number')) || '(no zone)',
     complete: cellValue(cellFor(row, 'Complete')) || 'Not Started',
@@ -1122,9 +1173,17 @@ async function getWorkOrders(){
     fabItems: cellValue(cellFor(row, 'No. of Fabrication Items')) || null,
     drawingCount: cellValue(cellFor(row, 'No. of Structural Drawings')) || null,
     designer: cellDisplayValue(cellFor(row, 'Designer')) || null
-  })).filter(j => j.complete !== 'Complete');
+  }));
 
-  // No client-side re-sort: keep the report's own row order.
+  if(fromSheet){
+    // The sheet holds every work order type, and has no useful row order, so
+    // newest work order first (W-14152 before W-14146).
+    jobs = jobs.filter(j => String(j.workOrderType).trim().toLowerCase() === CONFIG.JOB_TYPE.toLowerCase());
+    const num = j => parseInt(String(j.workOrderId).replace(/\D/g, ''), 10) || 0;
+    jobs.sort((a, b) => num(b) - num(a));
+  }
+  // The report needs no type filter and no re-sort: it's already filtered to
+  // Structural, and its own row order is the schedule.
   return jobs;
 }
 
@@ -1583,7 +1642,9 @@ async function annotateDrawingsPdf(originalBytes, pageEntries, counts){
    APP STATE
    ========================================================================= */
 const AppState = {
-  jobs: [],
+  jobs: [],               // the job list on screen
+  jobList: 'scheduled',   // which list button is selected (see JOB_LISTS)
+  listJobs: {},           // list name -> every job loaded for it (cache until Refresh)
   currentJob: null,
   files: [],              // [{id, name, createdAt, kind}]
   fileBytes: {},          // name -> ArrayBuffer (original, untouched)
@@ -1807,7 +1868,24 @@ document.getElementById('btnChangeToken').addEventListener('click', () => {
 /* =========================================================================
    JOB LIST
    ========================================================================= */
-document.getElementById('btnRefreshJobs').addEventListener('click', loadJobs);
+// The job lists. Scheduled is the schedule report (completed rows hidden);
+// Completed reads the Work Order sheet, since the report hides those rows.
+const JOB_LISTS = {
+  scheduled: { fromSheet: false, keep: j => j.complete !== 'Complete',
+               empty: 'No scheduled structural jobs found.' },
+  completed: { fromSheet: true,  keep: j => j.complete === 'Complete',
+               empty: 'No completed structural work orders found.' }
+};
+
+document.getElementById('btnRefreshJobs').addEventListener('click', () => loadJobs(true));
+document.querySelectorAll('#jobListTabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if(btn.dataset.list === AppState.jobList) return;
+    AppState.jobList = btn.dataset.list;
+    document.querySelectorAll('#jobListTabs button').forEach(b => b.classList.toggle('active', b === btn));
+    loadJobs(false);
+  });
+});
 
 document.getElementById('jobSearchInput').addEventListener('input', (e) => {
   AppState.jobSearchTerm = e.target.value;
@@ -1830,24 +1908,39 @@ function jobMatches(job, term){
   return term.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
 }
 
-async function loadJobs(){
+// force: fetch again even if this list is already loaded (Refresh). Each
+// list is cached once loaded, so flicking between them doesn't re-download
+// the Work Order sheet.
+async function loadJobs(force){
+  const listName = AppState.jobList;
+  const list = JOB_LISTS[listName];
   const container = document.getElementById('jobListContainer');
+  if(AppState.listJobs[listName] && force !== true){
+    AppState.jobs = AppState.listJobs[listName];
+    renderJobList();
+    return;
+  }
   container.innerHTML = '<div class="spinner"></div>';
   try{
-    AppState.jobs = await getWorkOrders();
+    const jobs = (await getWorkOrders(list.fromSheet)).filter(list.keep);
+    AppState.listJobs[listName] = jobs;
+    // Tapped the other list while this one loaded: that tap renders its own.
+    if(AppState.jobList !== listName) return;
+    AppState.jobs = jobs;
     renderJobList();
     const counts = await getSessionCounts();
-    AppState.jobs.forEach(j => { j.sessionCount = counts[j.workOrderId] || 0; });
-    renderJobList();
+    jobs.forEach(j => { j.sessionCount = counts[j.workOrderId] || 0; });
+    if(AppState.jobList === listName) renderJobList();
   }catch(e){
-    container.innerHTML = '<div class="empty">Couldn\'t load jobs.<br>' + escapeHtml(e.message) + '</div>';
+    if(AppState.jobList === listName)
+      container.innerHTML = '<div class="empty">Couldn\'t load jobs.<br>' + escapeHtml(e.message) + '</div>';
   }
 }
 
 function renderJobList(){
   const container = document.getElementById('jobListContainer');
   if(!AppState.jobs.length){
-    container.innerHTML = '<div class="empty">No scheduled structural jobs found.</div>';
+    container.innerHTML = '<div class="empty">' + escapeHtml(JOB_LISTS[AppState.jobList].empty) + '</div>';
     return;
   }
   const term = (AppState.jobSearchTerm || '').trim();
@@ -1855,11 +1948,11 @@ function renderJobList(){
   container.innerHTML = '';
   if(!visible.length){
     container.innerHTML = '<div class="empty">No jobs match &ldquo;' + escapeHtml(term) + '&rdquo;<br>' +
-      AppState.jobs.length + ' job' + (AppState.jobs.length === 1 ? '' : 's') + ' on the schedule.</div>';
+      AppState.jobs.length + ' job' + (AppState.jobs.length === 1 ? '' : 's') + ' in this list.</div>';
     return;
   }
   visible.forEach(job => {
-    const badgeClass = job.complete === 'Partially Complete' ? 'partial' : 'not-started';
+    const badgeClass = job.complete === 'Complete' ? 'complete' : job.complete === 'Partially Complete' ? 'partial' : 'not-started';
     const sessionCount = job.sessionCount || 0;
     const types = (job.itemTypes || '').split(',').map(s => s.trim()).filter(Boolean);
     const finishes = (job.finishes || '').split(',').map(s => s.trim()).filter(Boolean);

@@ -53,7 +53,16 @@ These cost real debugging time. Treat them as settled.
   Work Order sheet `8417646009601924`. Jobs render in the report's own row
   order. Rows marked Complete are hidden.
 - The report carries **no Work Order Type column** because it's already
-  filtered to Structural server-side. Don't add a client-side type filter.
+  filtered to Structural server-side. Don't add a client-side type filter to
+  the Scheduled list.
+- The job screen has two lists, like the Frame Ticker app: **Scheduled** (the
+  report above) and **Completed**. The report hides completed rows, so
+  Completed reads the Work Order sheet itself, asking for only the job list's
+  columns (`JOB_COLUMNS`), and keeps rows where Work Order Type is
+  `Structural` (`CONFIG.JOB_TYPE`) and Complete is `Complete`, newest work
+  order first. The sheet's primary column is titled `Work Order ID`; the
+  report shows it as `Primary`, so on the sheet it's found by its `primary`
+  flag and renamed. Each list is cached until Refresh.
 - Columns read, by title: Primary, Complete, Project & Zone Number, Designer,
   Scheduled Start Date, Scheduled End Date, Target Delivery Date, Work Record
   URL, Types of Items, Finishes, Total Weight (kg), No. of Structural

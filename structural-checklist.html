@@ -456,6 +456,24 @@
   }
   #filesSummary .count{font-size:14px;font-weight:700;}
   #filesSummary .count .n{color:var(--orange);}
+  /* Which drawing check is being ticked off. Big, because picking the wrong
+     one means a whole session counted against the wrong stage. */
+  #checkBar{
+    display:flex;gap:8px;padding:10px 14px;
+    background:var(--card);border-bottom:1px solid var(--line);
+  }
+  #checkBar button{
+    flex:1;min-height:var(--tap);padding:6px 8px;
+    border:2px solid var(--line);border-radius:12px;
+    background:var(--bg);color:var(--text);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+  }
+  #checkBar button .cl{font-size:14.5px;font-weight:800;line-height:1.15;text-align:center;}
+  #checkBar button .cp{font-size:12px;font-weight:700;color:var(--muted);}
+  #checkBar button.cdone .cp{color:var(--good);}
+  #checkBar button.active{background:var(--orange);border-color:var(--orange);color:#fff;}
+  #checkBar button.active .cp{color:#FFE3D2;}
+  #checkBar button:active{filter:brightness(.95);}
   .file-row{
     display:flex;align-items:center;gap:14px;
     background:var(--card);padding:16px 14px;
@@ -523,6 +541,13 @@
   }
   #counterPanel .cp-mark .sub{font-size:12px;color:#C9C5C0;font-weight:600;width:100%;}
   #counterPanel .cp-row{display:flex;align-items:center;gap:8px;}
+  /* Says which check the counter is for, so nobody ticks Fabricated while
+     thinking they're on Plates. Changed from the job screen. */
+  #counterPanel .cp-check{
+    align-self:flex-start;
+    font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;
+    padding:4px 10px;border-radius:7px;background:var(--orange);color:#fff;
+  }
   #counterPanel .counter button{width:64px;height:64px;font-size:34px;}
   #counterPanel .counter .cnt{color:#fff;font-size:22px;min-width:80px;}
   #counterPanel .counter .cnt small{color:#C9C5C0;}
@@ -704,6 +729,7 @@
           <div class="count"><span class="n" id="jobDoneCount">0</span> / <span id="jobTotalCount">0</span> items done across opened files</div>
           <button class="btn" style="width:auto;min-height:40px;padding:0 16px;font-size:13px;" id="btnSaveProgressFiles">Save Progress</button>
         </div>
+        <div id="checkBar"></div>
       </div>
       <div id="fileList"></div>
     </div>
@@ -741,6 +767,7 @@
         <canvas id="drawingCanvas"></canvas>
         <div id="pageTagRow"></div>
         <div id="counterPanel">
+          <div class="cp-check" id="cpCheck"></div>
           <div class="cp-mark"><span id="cpMark">Page</span><span class="sub" id="cpSub"></span></div>
           <div class="cp-row">
             <div class="counter">
@@ -841,8 +868,25 @@ const CONFIG = {
   CUTLIST_NAME_RE: /CUT[\s_\-]*LENGTHS?|JOB[\s_\-]*INFO[\s_\-]*FILE/i,
   // Marks look like C1000, B1002, GI903, BE3000, NF3014. Yard list cut sheets
   // write them with a slash (m/301), so one is allowed after the prefix.
-  MARK_RE: /^[A-Z]{1,6}\/?\d{2,6}[A-Z]?$/
+  MARK_RE: /^[A-Z]{1,6}\/?\d{2,6}[A-Z]?$/,
+  // Drawings are checked off three times, by different people at different
+  // stages, and each check is counted on its own: prepping the plates (plasma
+  // cut), prepping the posts and beams, then fabricating the assembly. Cut
+  // lists have only the one count. Ids are stored in localStorage count keys
+  // and logged to ss_session_log, so don't rename them; labels are free to
+  // change.
+  DRAWING_CHECKS: [
+    { id: 'plates', label: 'Plates / Plasma', stamp: 'PLATES' },
+    { id: 'beams',  label: 'Posts & Beams',   stamp: 'POSTS & BEAMS' },
+    { id: 'fab',    label: 'Fabricated',      stamp: 'FABRICATED' }
+  ]
 };
+// Drawing counts from before the three checks were all fabrication counts.
+const LEGACY_DRAWING_CHECK = 'fab';
+function drawingCheck(id){ return CONFIG.DRAWING_CHECKS.find(c => c.id === id) || CONFIG.DRAWING_CHECKS[0]; }
+// Up here rather than with the count helpers because the PDF markup code
+// (above the APP STATE banner, loaded by test/parsers.mjs) needs it too.
+function checkKey(check, key){ return check + ':' + key; }
 
 /* =========================================================================
    STORAGE HELPERS (ssc_ prefix so this app can share a tablet with the
@@ -880,6 +924,10 @@ const Store = {
     try{ return JSON.parse(localStorage.getItem('ssc_session_'+rowId) || 'null'); }
     catch(e){ return null; }
   },
+  // Which of the three drawing checks this tablet is ticking off for a job.
+  getCheck(rowId){ return localStorage.getItem('ssc_check_'+rowId) || CONFIG.DRAWING_CHECKS[0].id; },
+  setCheck(rowId, id){ localStorage.setItem('ssc_check_'+rowId, id); },
+
   setSessionStart(rowId, data){ localStorage.setItem('ssc_session_'+rowId, JSON.stringify(data)); },
   clearSessionStart(rowId){ localStorage.removeItem('ssc_session_'+rowId); }
 };
@@ -961,13 +1009,23 @@ function supabaseHeaders(extra){
 }
 
 async function addSessionLogRow(fields){
-  const res = await fetch(SUPABASE_URL + '/rest/v1/ss_session_log', {
+  const post = f => fetch(SUPABASE_URL + '/rest/v1/ss_session_log', {
     method: 'POST',
     headers: supabaseHeaders({ 'Content-Type': 'application/json', 'Prefer': 'return=minimal' }),
-    body: JSON.stringify(fields)
+    body: JSON.stringify(f)
   });
+  let res = await post(fields);
+  let body = res.ok ? '' : await res.text().catch(()=> '');
+  // drawing_checks arrived with sql/ss_session_log_drawing_checks.sql. Until
+  // that's been run, PostgREST rejects the unknown column (PGRST204); log the
+  // session without it rather than lose it.
+  if(!res.ok && 'drawing_checks' in fields && /drawing_checks/.test(body)){
+    const rest = Object.assign({}, fields);
+    delete rest.drawing_checks;
+    res = await post(rest);
+    body = res.ok ? '' : await res.text().catch(()=> '');
+  }
   if(!res.ok){
-    const body = await res.text().catch(()=> '');
     throw new Error('Session log save failed (' + res.status + '): ' + body.slice(0,200));
   }
 }
@@ -1493,19 +1551,30 @@ async function annotateDrawingsPdf(originalBytes, pageEntries, counts){
   const pages = pdfDoc.getPages();
   const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
+  // One stamp per check across the top of the page, in check order, so the
+  // file in Smartsheet shows every stage at a glance: green done, amber part
+  // way, grey not started. A page none of the checks has touched is left bare.
+  const GREEN = rgb(0.24, 0.56, 0.31), AMBER = rgb(0.85, 0.54, 0.12), GREY = rgb(0.55, 0.53, 0.51);
+  const size = 13, padX = 10, h = 26, gap = 6;
   pageEntries.forEach(e => {
-    const n = counts[e.key] || 0;
-    if(n <= 0) return;
+    const stamps = CONFIG.DRAWING_CHECKS.map(c => {
+      const n = counts[checkKey(c.id, e.key)] || 0;
+      return { text: c.stamp + ' ' + n + '/' + e.qty, n, color: n >= e.qty ? GREEN : (n > 0 ? AMBER : GREY) };
+    });
+    if(!stamps.some(st => st.n > 0)) return;
     const page = pages[e.page - 1];
     if(!page) return;
-    const done = n >= e.qty;
+    if(e.mark) stamps.push({ text: e.mark, color: rgb(0.15, 0.15, 0.14) });
     const { width, height } = page.getSize();
-    const text = (done ? 'COMPLETE ' : 'IN PROGRESS ') + n + '/' + e.qty + (e.mark ? '  ' + e.mark : '');
-    const size = 16;
-    const tw = font.widthOfTextAtSize(text, size) + 28;
-    const x = (width - tw) / 2, y = height - 46;
-    page.drawRectangle({ x, y, width: tw, height: 32, color: done ? rgb(0.24, 0.56, 0.31) : rgb(0.85, 0.54, 0.12), opacity: 0.9 });
-    page.drawText(text, { x: x + 14, y: y + 9, size, font, color: rgb(1,1,1) });
+    stamps.forEach(st => { st.w = font.widthOfTextAtSize(st.text, size) + padX * 2; });
+    const total = stamps.reduce((a, st) => a + st.w, 0) + gap * (stamps.length - 1);
+    let x = (width - total) / 2;
+    const y = height - 42;
+    stamps.forEach(st => {
+      page.drawRectangle({ x, y, width: st.w, height: h, color: st.color, opacity: 0.9 });
+      page.drawText(st.text, { x: x + padX, y: y + 8, size, font, color: rgb(1,1,1) });
+      x += st.w + gap;
+    });
   });
   return await pdfDoc.save();
 }
@@ -1519,7 +1588,8 @@ const AppState = {
   files: [],              // [{id, name, createdAt, kind}]
   fileBytes: {},          // name -> ArrayBuffer (original, untouched)
   fileParsed: {},         // name -> { kind:'cutlist', header, rows } | { kind:'drawings', pages }
-  counts: {},             // name -> { itemKey: n }
+  counts: {},             // name -> { itemKey: n }; drawings key as 'check:itemKey'
+  check: CONFIG.DRAWING_CHECKS[0].id,  // active drawing check for the open job
   current: null,          // {name, kind} of the open file
   drawingPages: [],
   drawingIndexPromise: null,
@@ -1545,10 +1615,38 @@ async function getAppAccountEmail(){
 /* =========================================================================
    COUNT HELPERS
    ========================================================================= */
+function isDrawingFile(name){
+  const f = AppState.files.find(x => x.name === name);
+  if(f) return f.kind === 'drawings';
+  const fs = AppState.currentJob ? Store.getFileState(AppState.currentJob.rowId, name) : null;
+  return !!(fs && fs.kind === 'drawings');
+}
+
+// Drawing counts live in one flat map per file, keyed 'check:itemKey' (see
+// checkKey), so the three checks on one page never share a number. Cut list
+// keys are bare.
+function countKey(name, key, check){
+  return isDrawingFile(name) ? checkKey(check || AppState.check, key) : key;
+}
+function getCount(name, key, check){ return fileCounts(name)[countKey(name, key, check)] || 0; }
+
+// Counts saved before the checks existed have bare keys; they were all
+// fabrication counts. Used on stored file state and on a stored session
+// snapshot alike, so a session started before the update still diffs cleanly.
+function migrateDrawingCounts(counts){
+  const ids = CONFIG.DRAWING_CHECKS.map(c => c.id + ':');
+  const out = {};
+  Object.keys(counts || {}).forEach(k => {
+    out[ids.some(p => k.startsWith(p)) ? k : checkKey(LEGACY_DRAWING_CHECK, k)] = counts[k];
+  });
+  return out;
+}
+
 function fileCounts(name){
   if(!AppState.counts[name]){
     const fs = AppState.currentJob ? Store.getFileState(AppState.currentJob.rowId, name) : null;
-    AppState.counts[name] = (fs && fs.counts) ? Object.assign({}, fs.counts) : {};
+    const stored = (fs && fs.counts) ? Object.assign({}, fs.counts) : {};
+    AppState.counts[name] = isDrawingFile(name) ? migrateDrawingCounts(stored) : stored;
   }
   return AppState.counts[name];
 }
@@ -1565,7 +1663,8 @@ function setCount(name, key, n){
   const qty = item ? item.qty : 1;
   n = Math.max(0, Math.min(qty, n));
   const counts = fileCounts(name);
-  if(n === 0) delete counts[key]; else counts[key] = n;
+  const k = countKey(name, key);
+  if(n === 0) delete counts[k]; else counts[k] = n;
   persistFile(name);
 }
 
@@ -1576,6 +1675,7 @@ function persistFile(name){
   Store.setFileState(AppState.currentJob.rowId, name, {
     kind,
     counts: fileCounts(name),
+    // Items and pieces are the same for every check (it's the same pages).
     totals: prog ? { items: prog.items, pieces: prog.pieces } : null,
     lastPage: (AppState.current && AppState.current.name === name)
       ? (kind === 'drawings' ? DV.page : CV.page)
@@ -1585,27 +1685,36 @@ function persistFile(name){
 }
 
 // Progress for one file: from the parsed items if loaded, otherwise from the
-// totals stored the last time it was opened. null if never opened.
-function fileProgress(name){
+// totals stored the last time it was opened. null if never opened. Drawings
+// report one check's progress, the active one unless another is named.
+function fileProgress(name, check){
   const counts = fileCounts(name);
   const items = itemsOf(name);
+  const drawing = isDrawingFile(name);
+  check = check || AppState.check;
   if(items){
     let done = 0, pieces = 0, piecesDone = 0;
-    items.forEach(i => { const n = counts[i.key] || 0; pieces += i.qty; piecesDone += Math.min(n, i.qty); if(n >= i.qty) done++; });
+    items.forEach(i => { const n = getCount(name, i.key, check); pieces += i.qty; piecesDone += Math.min(n, i.qty); if(n >= i.qty) done++; });
     return { items: items.length, itemsDone: done, pieces, piecesDone };
   }
   const fs = AppState.currentJob ? Store.getFileState(AppState.currentJob.rowId, name) : null;
   if(!fs || !fs.totals) return null;
   // Without the item list we can't tell qty per key, so count any keyed
   // entry with a positive count as pieces and rely on the stored totals.
-  const piecesDone = Object.values(counts).reduce((a,b) => a + b, 0);
+  const prefix = checkKey(check, '');
+  const piecesDone = Object.keys(counts)
+    .filter(k => !drawing || k.startsWith(prefix))
+    .reduce((a, k) => a + counts[k], 0);
   return { items: fs.totals.items, itemsDone: null, pieces: fs.totals.pieces, piecesDone };
 }
 
-function jobProgress(){
+// Cut lists plus the drawings under one check (the active one by default).
+// With drawingsOnly, just the drawings: what each check button shows.
+function jobProgress(check, drawingsOnly){
   let items = 0, itemsDone = 0, pieces = 0, piecesDone = 0;
   AppState.files.forEach(f => {
-    const p = fileProgress(f.name);
+    if(drawingsOnly && f.kind !== 'drawings') return;
+    const p = fileProgress(f.name, check);
     if(!p) return;
     items += p.items; pieces += p.pieces; piecesDone += p.piecesDone;
     if(p.itemsDone != null) itemsDone += p.itemsDone;
@@ -1826,10 +1935,17 @@ async function openJob(job){
     AppState.sessionSnapshot = {};
   }
   updateSessionBar();
+  AppState.check = drawingCheck(Store.getCheck(job.rowId)).id;
+  renderCheckBar();
 
   try{
     const attachments = await getRowAttachments(job.sheetId, job.rowId);
     AppState.files = classifyAttachments(attachments);
+    // A session started before the three checks existed snapshotted bare
+    // drawing keys; bring them in line with the counts they'll be diffed with.
+    Object.keys(AppState.sessionSnapshot).forEach(name => {
+      if(isDrawingFile(name)) AppState.sessionSnapshot[name] = migrateDrawingCounts(AppState.sessionSnapshot[name]);
+    });
     renderFileList();
     checkForRevisions(job);
     getIssuesForJob(job.workOrderId).then(byKey => {
@@ -1861,7 +1977,7 @@ function renderFileList(){
       '<div class="finfo">' +
         '<div class="fname">' + escapeHtml(f.name.replace(/\.pdf$/i, '')) +
           (f.revised ? '<span class="frame-tag-chips"><span class="tag-chip tag-girder">NEW REVISION</span></span>' : '') + '</div>' +
-        '<div class="fkind">' + (f.kind === 'cutlist' ? 'Cut length sheet \u00b7 tap to count off marks' : 'Drawings \u00b7 tap to count off each page') + '</div>' +
+        '<div class="fkind">' + (f.kind === 'cutlist' ? 'Cut length sheet \u00b7 tap to count off marks' : 'Drawings \u00b7 ' + escapeHtml(drawingCheck(AppState.check).label) + ' \u00b7 tap to count off each page') + '</div>' +
       '</div>' +
       '<div class="fprog"></div>';
     row.addEventListener('click', () => openFile(f));
@@ -1902,6 +2018,38 @@ function updateFileBadges(){
   const jp = jobProgress();
   document.getElementById('jobDoneCount').textContent = jp.itemsDone;
   document.getElementById('jobTotalCount').textContent = jp.items;
+  renderCheckBar();
+}
+
+// The three drawing checks, each with its own progress across the job's
+// drawings. Hidden when the job has no drawings to check.
+function renderCheckBar(){
+  const bar = document.getElementById('checkBar');
+  if(!bar) return;
+  const hasDrawings = AppState.files.some(f => f.kind === 'drawings');
+  bar.style.display = hasDrawings ? 'flex' : 'none';
+  if(!hasDrawings){ bar.innerHTML = ''; return; }
+  bar.innerHTML = '';
+  CONFIG.DRAWING_CHECKS.forEach(c => {
+    const p = jobProgress(c.id, true);
+    const btn = document.createElement('button');
+    btn.dataset.check = c.id;
+    if(c.id === AppState.check) btn.classList.add('active');
+    if(p.items > 0 && p.itemsDone >= p.items) btn.classList.add('cdone');
+    btn.innerHTML = '<span class="cl">' + escapeHtml(c.label) + '</span>' +
+      '<span class="cp">' + (p.items ? p.itemsDone + ' / ' + p.items + ' pages' : 'Open a drawing') + '</span>';
+    btn.addEventListener('click', () => setDrawingCheck(c.id));
+    bar.appendChild(btn);
+  });
+}
+
+function setDrawingCheck(id){
+  if(id === AppState.check) return;
+  AppState.check = drawingCheck(id).id;
+  if(AppState.currentJob) Store.setCheck(AppState.currentJob.rowId, AppState.check);
+  if(navigator.vibrate) navigator.vibrate(10);
+  renderFileList();
+  toast('Now checking: ' + drawingCheck(AppState.check).label, 'ok');
 }
 
 /* =========================================================================
@@ -2347,6 +2495,8 @@ function renderSessionList(sessions){
     return '<div class="session-card">' +
       '<div class="srow"><span>Started</span><b>' + escapeHtml(formatDateTime(s.session_start)) + '</b></div>' +
       '<div class="srow"><span>Saved</span><b>' + escapeHtml(formatDateTime(s.saved_at)) + '</b></div>' +
+      (s.drawing_checks ? '<div class="srow"><span>Drawing checks</span><b>' +
+        escapeHtml(String(s.drawing_checks).split(/,\s*/).map(id => drawingCheck(id).label).join(', ')) + '</b></div>' : '') +
       '<div class="sstats">' +
         '<span><span class="n">' + (s.items_completed_count ?? 0) + '</span> marks</span>' +
         '<span><span class="n">' + (s.pieces_this_session ?? 0) + '</span> pieces</span>' +
@@ -2420,7 +2570,8 @@ async function saveProgress(btn){
           total_items_done: m.totalItemsDone,
           total_items: m.totalItems,
           total_pieces_done: m.totalPiecesDone,
-          total_pieces: m.totalPieces
+          total_pieces: m.totalPieces,
+          drawing_checks: m.checks.length ? m.checks.join(', ') : null
         });
         Store.clearSessionStart(AppState.currentJob.rowId);
         AppState.sessionStartTime = null;
@@ -2438,26 +2589,39 @@ async function saveProgress(btn){
   }
 }
 
+// The delta since Start Job. A drawing page is diffed once per check, so
+// ticking a page under Plates and again under Fabricated is two pieces of
+// work. Only Fabricated counts towards kg fabricated. The job totals are for
+// the active check, matching what the job screen shows at save time.
 function sessionMetrics(){
-  const completed = [];
+  const completed = [], checks = new Set();
   let pieces = 0, metres = 0, kg = 0;
   AppState.files.forEach(f => {
     const items = itemsOf(f.name);
     if(!items) return;
     const now = fileCounts(f.name);
     const before = AppState.sessionSnapshot[f.name] || {};
-    items.forEach(i => {
-      const n = now[i.key] || 0, b = before[i.key] || 0;
-      const delta = Math.max(0, n - b);
-      if(n >= i.qty && b < i.qty) completed.push(f.name.replace(/\.pdf$/i, '') + ': ' + (i.mark || i.label));
-      pieces += delta;
-      if(f.kind === 'cutlist' && i.lengthMm) metres += delta * i.lengthMm / 1000;
-      const unit = i.unitWeightKg || (i.weightKg && i.qty ? i.weightKg / i.qty : 0);
-      if(f.kind === 'drawings' && unit) kg += delta * unit;
+    const passes = f.kind === 'drawings' ? CONFIG.DRAWING_CHECKS : [null];
+    passes.forEach(c => {
+      items.forEach(i => {
+        const k = c ? checkKey(c.id, i.key) : i.key;
+        const n = now[k] || 0, b = before[k] || 0;
+        const delta = Math.max(0, n - b);
+        if(n >= i.qty && b < i.qty) completed.push(f.name.replace(/\.pdf$/i, '') + ': ' + (i.mark || i.label) + (c ? ' (' + c.label + ')' : ''));
+        if(c && n !== b) checks.add(c.id);
+        pieces += delta;
+        if(f.kind === 'cutlist' && i.lengthMm) metres += delta * i.lengthMm / 1000;
+        const unit = i.unitWeightKg || (i.weightKg && i.qty ? i.weightKg / i.qty : 0);
+        if(c && c.id === 'fab' && unit) kg += delta * unit;
+      });
     });
   });
   const jp = jobProgress();
-  return { completed, pieces, metres, kg, totalItemsDone: jp.itemsDone, totalItems: jp.items, totalPiecesDone: jp.piecesDone, totalPieces: jp.pieces };
+  return {
+    completed, pieces, metres, kg,
+    checks: CONFIG.DRAWING_CHECKS.filter(c => checks.has(c.id)).map(c => c.id),
+    totalItemsDone: jp.itemsDone, totalItems: jp.items, totalPiecesDone: jp.piecesDone, totalPieces: jp.pieces
+  };
 }
 
 document.getElementById('btnSaveProgress').addEventListener('click', (e) => saveProgress(e.currentTarget));
@@ -2689,6 +2853,7 @@ function updateCounterPanel(){
   const panel = document.getElementById('counterPanel');
   if(!AppState.current || AppState.current.kind !== 'drawings'){ panel.style.display = 'none'; return; }
   panel.style.display = 'flex';
+  document.getElementById('cpCheck').textContent = drawingCheck(AppState.check).label;
   const entry = currentPageEntry();
   const name = AppState.current.name;
   if(!entry){
@@ -2702,7 +2867,7 @@ function updateCounterPanel(){
     document.getElementById('cpState').textContent = 'Indexing';
     return;
   }
-  const n = fileCounts(name)[entry.key] || 0;
+  const n = getCount(name, entry.key);
   const done = n >= entry.qty, partial = n > 0 && !done;
   document.getElementById('cpMark').textContent = entry.label;
   const sub = [];
@@ -2725,13 +2890,13 @@ function updateCounterPanel(){
 document.getElementById('cpPlus').addEventListener('click', () => {
   const entry = currentPageEntry(); if(!entry) return;
   if(navigator.vibrate) navigator.vibrate(10);
-  setCount(AppState.current.name, entry.key, (fileCounts(AppState.current.name)[entry.key] || 0) + 1);
+  setCount(AppState.current.name, entry.key, getCount(AppState.current.name, entry.key) + 1);
   updateCounterPanel();
 });
 document.getElementById('cpMinus').addEventListener('click', () => {
   const entry = currentPageEntry(); if(!entry) return;
   if(navigator.vibrate) navigator.vibrate(10);
-  setCount(AppState.current.name, entry.key, (fileCounts(AppState.current.name)[entry.key] || 0) - 1);
+  setCount(AppState.current.name, entry.key, getCount(AppState.current.name, entry.key) - 1);
   updateCounterPanel();
 });
 document.getElementById('cpIssue').addEventListener('click', () => {
@@ -2761,7 +2926,7 @@ function renderPageGrid(term){
   listEl.className = 'page-grid';
   listEl.innerHTML = '';
   term = term.trim().toUpperCase();
-  const counts = AppState.current ? fileCounts(AppState.current.name) : {};
+  const name = AppState.current ? AppState.current.name : null;
   const pages = AppState.drawingPages.length
     ? AppState.drawingPages
     : Array.from({length: DV.count}, (_, i) => ({page: i+1, key: 'PAGE ' + (i+1), label: 'Page ' + (i+1), mark: null, qty: 1, tags: []}));
@@ -2776,7 +2941,7 @@ function renderPageGrid(term){
   }
   matches.forEach(p => {
     const btn = document.createElement('button');
-    const n = counts[p.key] || 0;
+    const n = name ? getCount(name, p.key) : 0;
     if(p.page === DV.page) btn.classList.add('current');
     if(n >= p.qty) btn.classList.add('pdone'); else if(n > 0) btn.classList.add('ppartial');
     const tagChips = (p.tags && p.tags.length)

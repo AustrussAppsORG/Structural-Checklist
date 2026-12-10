@@ -76,6 +76,11 @@ Project is shared with the LGS app; tables are separate.
 | `session_log`, `frame_issues` | LGS app. Leave alone. |
 | `ss_session_log`, `ss_issues` | Structural app. DDL in `sql/`. |
 
+`ss_session_log.drawing_checks` (text, comma-joined check ids touched in the
+session) comes from `sql/ss_session_log_drawing_checks.sql`. If that hasn't
+been run, `addSessionLogRow` retries the insert without the column, so the
+session is still logged.
+
 RLS restricts the anon (publishable) key to select and insert. The publishable
 key is hardcoded in the HTML by design; that's what it's for. The Worker's
 `APP_KEY` is **not** in the repo and must never be committed: it's entered on
@@ -139,6 +144,32 @@ counter in the panel over the sheet.
 
 Counts are stored per work order row and **per attachment name**, so a new
 version of a file keeps its progress.
+
+### Three drawing checks
+
+Drawings are checked off three times, independently, usually by different
+people at different stages: **Plates / Plasma**, **Posts & Beams**, and
+**Fabricated** (`CONFIG.DRAWING_CHECKS`, ids `plates`, `beams`, `fab`). Cut
+lists have only the one count.
+
+- The operator picks the check with the big toggle on the job (files) screen.
+  It's remembered per job per tablet (`ssc_check_<rowId>`), each button shows
+  that check's progress across the job's opened drawings, and the counter panel
+  over the sheet names the active check.
+- Drawing counts sit in the same flat per-file map, keyed `check:itemKey`
+  (`checkKey`). Always go through `getCount` / `setCount` / `countKey`, never
+  `fileCounts(name)[key]`, or a drawing count lands under no check.
+- Counts saved before the checks existed have bare keys and were all
+  fabrication counts; `migrateDrawingCounts` moves them under `fab:` on load,
+  and does the same to a stored session snapshot so its delta stays right.
+- The ids are stored in localStorage keys and in `ss_session_log`. Labels can
+  change; ids can't.
+- File badges, the job summary and the session's job totals are cut lists plus
+  the **active** check. The session delta counts every check (a page ticked
+  under Plates and Fabricated is two pieces of work), and only Fabricated adds
+  to kg fabricated.
+- Save Progress stamps each touched drawing page with one pill per check
+  (green done, amber part way, grey not started) plus the mark.
 
 Save Progress uploads the marked-up copy of every opened file with at least
 one count as a **new version of the original attachment**, same name, never a

@@ -179,6 +179,29 @@ click(d.getElementById('cpPlus'));
 check('reaching quantity completes the page', [d.getElementById('cpCount').textContent, d.getElementById('cpState').textContent], ['2', 'Complete']);
 check('plus disabled at the cap', d.getElementById('cpPlus').disabled, true);
 
+console.log('\ndrawings: three independent checks');
+check('panel names the check being counted', d.getElementById('cpCheck').textContent, 'Plates / Plasma');
+w.eval("renderCheckBar()");
+check('check bar shows all three, first one active',
+  [...d.querySelectorAll('#checkBar button')].map(b => [b.dataset.check, b.classList.contains('active')]),
+  [['plates', true], ['beams', false], ['fab', false]]);
+check('check button shows its own progress',
+  d.querySelector('#checkBar button[data-check="plates"] .cp').textContent, '1 / 2 pages');
+click(d.querySelector('#checkBar button[data-check="fab"]'));
+w.eval("updateCounterPanel()");
+check('switching check starts the page from zero',
+  [d.getElementById('cpCheck').textContent, d.getElementById('cpCount').textContent, d.getElementById('cpState').textContent],
+  ['Fabricated', '0', 'Not started']);
+click(d.getElementById('cpPlus'));
+check('counts under one check leave the others alone',
+  w.eval("JSON.stringify(fileCounts('STRUCTURAL PRODUCTION.pdf'))"), '{"plates:C1006":2,"fab:C1006":1}');
+check('fabricated progress is its own', d.querySelector('#checkBar button[data-check="fab"] .cp').textContent, '0 / 2 pages');
+click(d.querySelector('#checkBar button[data-check="plates"]'));
+w.eval("updateCounterPanel()");
+check('switching back keeps the earlier count', d.getElementById('cpCount').textContent, '2');
+check('counts saved before the checks existed become fabrication counts',
+  w.eval("JSON.stringify(migrateDrawingCounts({'C1006':2,'beams:C1005':1}))"), '{"fab:C1006":2,"beams:C1005":1}');
+
 /* ---------------------------------------------------------- job-wide totals */
 console.log('\nprogress rollup');
 // Known gap, deliberately pinned: a sheet that parsed to zero rows falls back
@@ -189,6 +212,14 @@ console.log('\nprogress rollup');
 check('job progress across both files',
   w.eval("(function(){var p=jobProgress();return [p.items,p.itemsDone,p.pieces,p.piecesDone];})()"),
   [4, 2, 9, 3]);
+
+console.log('\nsession metrics per check');
+w.eval("AppState.sessionSnapshot = {}");
+check('session names the checks it touched, in check order',
+  w.eval("JSON.stringify(sessionMetrics().checks)"), '["plates","fab"]');
+check('a completed page is labelled with its check',
+  w.eval("sessionMetrics().completed.filter(c => c.includes('STRUCTURAL'))"), ['STRUCTURAL PRODUCTION: C1006 (Plates / Plasma)']);
+check('only the Fabricated check counts as kg fabricated', w.eval("sessionMetrics().kg"), 37);
 
 /* ------------------------------------------------ versions: which to count */
 console.log('\nversions: which drawing to count against');
@@ -264,6 +295,20 @@ check('uploaded as a new version of the original, same name',
   [up.get('mode'), up.get('attachmentId'), up.get('filename')], ['version', '77', 'CUT LENGTHS.pdf']);
 check('no IN PROGRESS copy is created', calls.some(c => decodeURIComponent(c.url).includes('IN PROGRESS')), false);
 check('markup is keyworded with its clean source', w.eval('JSON.stringify(window.__keywords)'), '["austruss-ssc-markup","ssc-source:70"]');
+
+console.log('\nsession log: before the drawing_checks column exists');
+const posts = [];
+w.fetch = async (url, opts) => {
+  if(!String(url).includes('ss_session_log')) return route(url, opts);
+  const body = JSON.parse(opts.body);
+  posts.push(Object.keys(body).includes('drawing_checks'));
+  return 'drawing_checks' in body
+    ? { ok: false, status: 400, text: async () => '{"code":"PGRST204","message":"Could not find the \'drawing_checks\' column of \'ss_session_log\'"}' }
+    : { ok: true, text: async () => '' };
+};
+let logErr = null;
+try{ await w.eval("addSessionLogRow({ work_order_id: 'WO1', drawing_checks: 'fab' })"); }catch(e){ logErr = e.message; }
+check('retries without the column instead of losing the session', [posts, logErr], [[true, false], null]);
 
 console.log('\nruntime errors: ' + (runtimeErrors.length ? runtimeErrors.join('; ') : 'none'));
 console.log(failures + ' failure(s).');

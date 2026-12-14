@@ -8,7 +8,6 @@
  *
  *   node test/parsers.mjs                  # every PDF in samples/
  *   node test/parsers.mjs cut              # only files whose name contains "cut"
- *   node test/parsers.mjs --annotate       # also write marked-up copies to test/out/
  *
  * Add every sheet that misparses to samples/ and leave it there permanently.
  * That's what stops a fix for one layout quietly breaking the others.
@@ -25,10 +24,8 @@ const PDFLib = require('pdf-lib');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const APP = path.join(ROOT, 'structural-checklist.html');
 const SAMPLES = path.join(ROOT, 'samples');
-const OUT = path.join(ROOT, 'test', 'out');
 
 const args = process.argv.slice(2);
-const wantAnnotate = args.includes('--annotate');
 const filter = args.filter(a => !a.startsWith('--'))[0] || '';
 
 /* ---------------------------------------------------------------------------
@@ -56,8 +53,8 @@ function loadParsers(){
   };
   const fn = new Function(...Object.keys(ctx), code + `
     return { CONFIG, loadPdf, extractCutList, buildDrawingIndex,
-             annotateCutListPdf, annotateDrawingsPdf, classifyAttachments, extractTags,
-             markupKeywords, parseMarkupKeywords, checkKey };`);
+             classifyAttachments, extractTags, parseMarkupKeywords, checkKey,
+             fileItemsSummary, stageOfKey, keyOfStage, countsFromRows };`);
   return fn(...Object.values(ctx));
 }
 
@@ -94,13 +91,6 @@ async function checkCutList(file){
   const keys = rows.map(r => r.key);
   if(new Set(keys).size !== keys.length) fail('duplicate row keys: counts would collide');
 
-  if(wantAnnotate){
-    const counts = {};
-    rows.forEach((r, i) => { counts[r.key] = i % 2 ? Math.max(1, r.qty - 1) : r.qty; });
-    const out = path.join(OUT, path.basename(file, '.pdf') + '.annotated.pdf');
-    fs.writeFileSync(out, await api.annotateCutListPdf(bytes(file), rows, counts));
-    console.log('  wrote ' + path.relative(ROOT, out) + ' (odd rows part-counted, even rows complete)');
-  }
 }
 
 async function checkDrawings(file){
@@ -124,21 +114,10 @@ async function checkDrawings(file){
   const keys = pages.map(p => p.key);
   if(new Set(keys).size !== keys.length) fail('duplicate page keys: counts would collide');
   pages.forEach(p => { if(!p.qty || p.qty < 1) fail('page ' + p.page + ': qty missing'); });
+  // What goes to ss_files for the Operations Board: one entry per page, as JSON.
+  const summary = JSON.parse(JSON.stringify(api.fileItemsSummary({ kind: 'drawings', pages })));
+  if(summary.length !== pages.length || summary.some(i => !i.key || !(i.qty >= 1))) fail('board item summary is off');
 
-  if(wantAnnotate){
-    // Drawing counts are per check. Plates done everywhere, posts and beams
-    // part-done on every other page, fabrication only started on every third,
-    // so the output shows every stamp state.
-    const counts = {};
-    pages.forEach((p, i) => {
-      counts[api.checkKey('plates', p.key)] = p.qty;
-      if(i % 2 === 0) counts[api.checkKey('beams', p.key)] = Math.max(1, p.qty - 1);
-      if(i % 3 === 0) counts[api.checkKey('fab', p.key)] = 1;
-    });
-    const out = path.join(OUT, path.basename(file, '.pdf') + '.annotated.pdf');
-    fs.writeFileSync(out, await api.annotateDrawingsPdf(bytes(file), pages, counts));
-    console.log('  wrote ' + path.relative(ROOT, out) + ' (plates done, beams on even pages, fab started every third)');
-  }
 }
 
 /* -------------------------------------------------------------------- main */
@@ -146,7 +125,6 @@ if(!fs.existsSync(SAMPLES)){
   console.error('No samples/ folder. Put real production PDFs in ' + path.relative(ROOT, SAMPLES) + ' first.');
   process.exit(1);
 }
-if(wantAnnotate) fs.mkdirSync(OUT, { recursive: true });
 
 const files = fs.readdirSync(SAMPLES)
   .filter(f => f.toLowerCase().endsWith('.pdf'))
@@ -186,10 +164,10 @@ for(const f of files){
   console.log('\n=== markup note round-trip  [' + f + ']');
   try{
     const src = bytes(path.join(SAMPLES, f));
-    const pages = await api.buildDrawingIndex(await api.loadPdf(src.slice()));
-    const marked = await api.annotateDrawingsPdf(src.slice(), pages, { [api.checkKey('fab', pages[0].key)]: 1 });
-    const doc = await PDFLib.PDFDocument.load(marked);
-    doc.setKeywords(api.markupKeywords({ sourceId: '123456', skipId: '789' }));
+    // The app no longer writes markups, but versions it uploaded before Dec
+    // 2026 are still in Smartsheet and their note must still read back.
+    const doc = await PDFLib.PDFDocument.load(src.slice());
+    doc.setKeywords(['austruss-ssc-markup', 'ssc-source:123456', 'ssc-skip:789']);
     const meta = await (await api.loadPdf(await doc.save())).getMetadata();
     const note = api.parseMarkupKeywords(meta.info && meta.info.Keywords);
     console.log('  read back: ' + JSON.stringify(note));
@@ -197,6 +175,24 @@ for(const f of files){
     const plain = await (await api.loadPdf(src.slice())).getMetadata();
     if(api.parseMarkupKeywords(plain.info && plain.info.Keywords)) fail('an untouched drawing reads as a markup');
   }catch(e){ fail('markup round-trip threw: ' + e.message); }
+}
+
+// Counts go to Supabase as (stage, item_key); they must come back to the
+// same in-app key, or a count saved on one tablet lands nowhere on another.
+{
+  console.log('\n=== Supabase count keys');
+  const cases = [['cutlist', 'C1000'], ['cutlist', 'P8000#2'], ['drawings', 'fab:C1006'], ['drawings', 'plates:PAGE 3'], ['drawings', 'beams:RHS-150X50X3.0_BP']];
+  cases.forEach(([kind, key]) => {
+    const { stage, item } = api.stageOfKey(kind, key);
+    const back = api.keyOfStage(stage, item);
+    console.log('  ' + kind + ' ' + key + ' -> ' + stage + ' / ' + item);
+    if(back !== key) fail('count key ' + key + ' came back as ' + back);
+  });
+  const got = JSON.stringify(api.countsFromRows([
+    { file_name: 'a.pdf', stage: 'cut', item_key: 'C1', count: 2 },
+    { file_name: 'b.pdf', stage: 'fab', item_key: 'C2', count: 1 },
+    { file_name: 'b.pdf', stage: 'plates', item_key: 'C2', count: 0 }]));
+  if(got !== '{"a.pdf":{"C1":2},"b.pdf":{"fab:C2":1}}') fail('countsFromRows: ' + got);
 }
 
 console.log('\n' + files.length + ' file(s) checked, ' + failures + ' problem(s).');

@@ -10,6 +10,7 @@ place and served as-is.
 |---|---|---|
 | `frame-checklist.html` | LGS | FRAMECAD detailer report + production drawings |
 | `structural-checklist.html` | Structural steel | Cut length sheets + production drawings |
+| `operations-board.html` | Structural office | Read-only board of every scheduled structural job |
 
 The structural app is the newer one and is the usual subject of work here. It
 was built as a sibling of the LGS app and deliberately shares its design
@@ -26,26 +27,27 @@ These cost real debugging time. Treat them as settled.
   in `smartsheet-proxy-worker.js`, which holds the Smartsheet token as a
   secret. A separate `APP_KEY` guards the Worker, so leaking its URL alone
   doesn't hand out Smartsheet access.
-- **Attachment uploads are raw bytes** with exact `Content-Type`,
-  `Content-Length` and `Content-Disposition` headers. Not multipart, not JSON,
-  not base64. The Worker sets these; don't reshape the body.
+- **The structural app no longer uploads anything to Smartsheet** (Dec 2026):
+  re-versioning attachments on every save was slowing the sheet down, so
+  counts live in Supabase. Don't bring uploads back. The Worker's `/upload`
+  route is still there for the LGS app; if it's ever used, uploads are raw
+  bytes with exact `Content-Type`, `Content-Length` and
+  `Content-Disposition` headers, never multipart, JSON or base64.
 - **Attachment downloads go through the Worker's `/download`**, which resolves
   the pre-signed URL and fetches the bytes in the same request. That URL
   expires in 60 seconds and the client must never see it. Don't send an
   Authorization header when fetching a pre-signed URL; it can break it.
-- **Re-resolve an attachment's live ID immediately before writing to it.** A
-  version bump changes the ID, so one fetched earlier is already stale. See
-  `resolveLiveAttachment`.
 - **Read cell `value`, not `displayValue`** — except contact-list columns
   (Designer), where `displayValue` is the person's name and `value` is their
   email, and multi-picklists (Types of Items, Finishes), where `displayValue`
   holds the comma-joined text and `value` is null.
 - **Match Smartsheet columns by title, never by hardcoded column ID.**
-- **Supabase does send proper CORS headers**, so session logging and issue
-  notes go direct from the browser. Only Smartsheet needs the Worker.
+- **Supabase does send proper CORS headers**, so counts, session logging and
+  issue notes go direct from the browser. Only Smartsheet needs the Worker.
 - **Never use localStorage as the source of truth for anything that matters.**
-  It holds connection details, per-job progress and the active session only.
-  Real state goes to Smartsheet or Supabase.
+  It holds connection details, the active session, the check picked per job,
+  a cache of counts for offline use, and the outbox of unsent writes
+  (`ssc_outbox`). Counts are in Supabase.
 
 ## Smartsheet specifics (structural app)
 
@@ -84,6 +86,17 @@ Project is shared with the LGS app; tables are separate.
 |---|---|
 | `session_log`, `frame_issues` | LGS app. Leave alone. |
 | `ss_session_log`, `ss_issues` | Structural app. DDL in `sql/`. |
+| `ss_counts`, `ss_files` (+ `_latest` views) | Structural app and the Operations Board. `sql/ss_counts_and_files.sql`. |
+
+`ss_counts` is append-only, one row per tap: `work_order_id`, `file_name`,
+`stage` (`cut` on a cut list, else the drawing check `plates` / `beams` /
+`fab`), `item_key` (bare, no check prefix), absolute `count`, `device`. The
+latest row per (work order, file, stage, item) is the count;
+`ss_counts_latest` gives just those. `ss_files` is what a tablet read from a
+file: `kind`, `items` (key, mark, label, qty, page, desc, size, lengthMm,
+weightKg; no positions) and the version note `source_id` / `skip_id`. A row is
+only added when one of those changes (`recordFile`). Both views are
+`security_invoker`, so the tables' RLS applies.
 
 `ss_session_log.drawing_checks` (text, comma-joined check ids touched in the
 session) comes from `sql/ss_session_log_drawing_checks.sql`. If that hasn't
@@ -102,14 +115,15 @@ doesn't have to be typed twice.
 
 ## PDF parsing
 
-Uses pdf.js 3.11.174 (loaded from cdnjs) to read the text layer, and pdf-lib
-1.17.1 to write marked-up copies.
+Uses pdf.js 3.11.174 (loaded from cdnjs) to read the text layer. (pdf-lib was
+used to write marked-up copies until Dec 2026; the app no longer loads it.
+The test harness still uses it to build a fake old markup.)
 
 - **Always work in viewport coordinates.** `getPageItems` converts every item
   through `page.getViewport().convertToViewportPoint`. The cut length sheets
   are stored with a 90 degree page rotation, so raw `transform[4]/[5]` has x
-  and y swapped. Raw coordinates are kept alongside, but only for pdf-lib,
-  which works in unrotated PDF space.
+  and y swapped. Raw coordinates are still kept alongside (they were for
+  pdf-lib, which works in unrotated PDF space).
 - **Cluster rows with a Y tolerance (4pt), never exact equality.** Cells in one
   row of the Excel-exported cut sheet sit 1 to 2pt apart on different
   baselines. Exact matching splits a single row into two.
@@ -151,8 +165,22 @@ amber. Cut list marks with quantity 1 are a single tap; above 1 they get a
 compact plus/minus so a part-cut mark reads 2/4. Drawing pages use the larger
 counter in the panel over the sheet.
 
-Counts are stored per work order row and **per attachment name**, so a new
+Counts are stored per work order and **per attachment name**, so a new
 version of a file keeps its progress.
+
+### Where counts live
+
+In Supabase (`ss_counts`), not in the PDFs. Every tap goes through
+`setCount` -> `queueCount` -> the outbox -> `ss_counts`, so a tap made with
+no Wi-Fi waits in `ssc_outbox` and is sent on the next flush (every 30s, on
+`online`, or by tapping the sync pill in the top bar: Saved / N to sync /
+Offline). Opening a job, and going back to its file list, loads everyone's
+counts (`loadJobCounts`) with any unsent taps on top, so two tablets on one
+job stay in step. Offline, the app shows the last counts this tablet cached.
+
+The first time a tablet opens a job after the move, counts it kept in
+localStorage are sent up, but only for files Supabase has nothing on
+(`migratedToSupabase` in the job state), so it never overwrites newer work.
 
 ### Three drawing checks
 
@@ -177,46 +205,67 @@ lists have only the one count.
   the **active** check. The session delta counts every check (a page ticked
   under Plates and Fabricated is two pieces of work), and only Fabricated adds
   to kg fabricated.
-- Save Progress stamps each touched drawing page with one pill per check
-  (green done, amber part way, grey not started) plus the mark.
+### Sessions
 
-Save Progress uploads the marked-up copy of every opened file with at least
-one count as a **new version of the original attachment**, same name, never a
-fresh duplicate. (It used to upload a separate `IN PROGRESS: <name>.pdf`; those
-older uploads stay hidden.) Start Job snapshots the counts; the next Save
-Progress logs the delta to `ss_session_log` and clears the session. Start Job on
-its own writes nothing.
+Start Job snapshots the counts (localStorage). **End Session** (it replaced
+Save Progress; the buttons only show while a session is running) flushes the
+outbox, logs the delta to `ss_session_log` and clears the session. Neither
+writes counts: those are already saved on every tap.
 
-**Never count against the app's own markup.** Parsing it reads the stamps back
-as text, and the next save stacks new marks on old ones. So opening a file
-always goes back to a clean drawing version:
+### Drawing versions
 
-- App saves always come from the Worker token's Smartsheet account
-  (`/users/me`); designers upload revisions from their own logins. That's how
+**Never count against the app's own markup.** Until Dec 2026 Save Progress
+uploaded a marked-up copy as a new version of each file (and before that a
+separate `IN PROGRESS: <name>.pdf`, still hidden). Those versions are still in
+Smartsheet, and parsing one would read its stamps back as text. So opening a
+file always goes back to a clean drawing version:
+
+- Those saves came from the Worker token's Smartsheet account (`/users/me`);
+  designers upload revisions from their own logins. That's how
   `pickWorkingVersion` tells the two apart in the version history
   (`/sheets/{id}/attachments/{id}/versions`, via the Worker's `/api`
-  passthrough, so the Worker needs no extra route).
-- Each markup carries PDF keywords: `austruss-ssc-markup ssc-source:<id>
-  [ssc-skip:<id>]`, naming the clean version it was drawn from and any newer
-  revision the team chose not to switch to. `cleanOf` follows that note as a
-  safety net whenever the history can't be trusted.
-- A designer version newer than the last save gets a NEW REVISION badge in the
-  file list, and opening the file asks: keep counting on the version you
-  started, or switch. Counts are keyed by mark, so they carry over either way.
+  passthrough).
+- Which version a file is counted on, and any newer revision declined, is
+  kept in `ss_files` (`source_id`, `skip_id`). For jobs counted before the
+  move, the note is read from the old markup's PDF keywords
+  (`austruss-ssc-markup ssc-source:<id> [ssc-skip:<id>]`); `cleanOf` follows
+  that note as a safety net whenever the history can't be trusted.
+- A designer version newer than the one counted on (and not declined) gets a
+  NEW REVISION badge in the file list, and opening the file asks: keep
+  counting on the version you started, or switch. Counts are keyed by mark,
+  so they carry over either way.
+
+## Operations Board
+
+`operations-board.html`, served next to the app
+(`.../Structural-Checklist/operations-board.html`), for the office. Read-only:
+it writes nothing anywhere. Uses the same Worker URL and App Key (from
+localStorage, `ssc_` or `fc_`, or a connect form on a PC that hasn't got
+them).
+
+- Jobs: the same schedule report, completed rows left off.
+- Per job, four bars: Cut list, Plates / Plasma, Posts & Beams, Fabricated,
+  as pieces done / total from `ss_files_latest` + `ss_counts_latest` (each
+  count capped at its item's qty), plus target delivery (red when past),
+  issues from `ss_issues`, and time of the last count. Status chips: Not
+  started, In progress, Fabricated (every drawing piece fabricated).
+- Click a job for a table per file: every mark (cut list) or page (drawings)
+  with a cell per stage, and the row's files nobody has opened on a tablet yet
+  (fetched from Smartsheet on demand). **A file only has totals once a tablet
+  has opened it**, so the board says so instead of guessing.
+- Refreshes every 2 minutes. Stage ids must match the app's
+  (`CONFIG.DRAWING_CHECKS` plus `cut`).
 
 ## Known gaps
 
 - A cut sheet that parses to zero rows falls back to one tick per page. Those
   page ticks do **not** roll up into the job-wide totals. Pinned by a test in
   `test/ui.mjs`; if you fix it, that expectation moves from 3 to 4.
-- Uploads all show as authored by whoever the Worker's token belongs to, not
-  the operator holding the tablet. Matches how the apps were scoped (one shared
-  login), but it's a real limitation if upload history ever needs to name a
-  person.
-- Smartsheet's API caps uploads at 30MB.
+- Counts name a tablet (`device`), not a person: one shared login per bay.
 - If whoever owns the Worker's Smartsheet token also uploads drawings from that
-  same login, the app will take those uploads for its own saves and skip them
+  same login, the app will take those uploads for old app saves and skip them
   as working versions. Designers must upload from their own accounts.
+- The board's totals only cover files a tablet has opened (see above).
 
 ## Testing
 
@@ -227,8 +276,8 @@ caught real bugs.
 npm install                      # pdfjs-dist@3.11.174, pdf-lib@1.17.1, jsdom
 node test/parsers.mjs            # real parsers against every PDF in samples/
 node test/parsers.mjs cut        # only filenames containing "cut"
-node test/parsers.mjs --annotate # also write marked-up PDFs to test/out/
 node test/ui.mjs                 # boots the app in jsdom and clicks through it
+node test/board.mjs              # boots the Operations Board with stubbed data
 ```
 
 `test/parsers.mjs` pulls the parser functions straight out of the HTML rather
@@ -236,8 +285,8 @@ than reimplementing them, so it can't drift from the app. It splits the inline
 script at the `APP STATE` banner comment: everything above is DOM-free logic.
 **If you rename that banner, update the marker in the harness.**
 
-`test/ui.mjs` runs the app's real inline JS in jsdom with pdf.js and pdf-lib
-stubbed, and asserts on wiring the parser tests can't see: element ids,
+`test/ui.mjs` runs the app's real inline JS in jsdom with pdf.js, Smartsheet
+and Supabase stubbed, and asserts on wiring the parser tests can't see: element ids,
 listeners, rendering, progress arithmetic. It exposes internals via an
 `Object.assign(window, {...})` list at the bottom of the file; if you rename an
 exported name, update that list too.

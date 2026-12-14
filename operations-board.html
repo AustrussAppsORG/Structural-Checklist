@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Structural Operations Board</title>
+<!--
+  Structural Operations Board: read-only office view of every scheduled
+  structural job, from the same data the tablets write.
+
+  - Jobs: the "Structural - Work Orders (Working)" report, through the same
+    Cloudflare Worker as the tablet app (Smartsheet sends no CORS headers).
+  - Progress: Supabase ss_files_latest (what each file holds, written when a
+    tablet first opens it) and ss_counts_latest (every count, written on each
+    tap). Supabase sends CORS headers, so it's called direct.
+  - Writes nothing anywhere.
+
+  A file only has totals once a tablet has opened it, so a job's bars cover
+  the files opened so far; the detail view lists files nobody has opened yet.
+-->
+<style>
+  :root{
+    --orange:#F26B22;
+    --orange-dark:#D9581A;
+    --charcoal:#262524;
+    --charcoal-2:#3A3836;
+    --bg:#F2F1EE;
+    --card:#FFFFFF;
+    --text:#231F1E;
+    --muted:#7A7570;
+    --line:#E3E0DA;
+    --good:#3E8E4F;
+    --good-bg:#E4F2E7;
+    --amber:#D98A1F;
+    --amber-bg:#FCEFD9;
+    --bad:#C2483C;
+    --bad-bg:#F8E1DE;
+    --none:#E9E6E1;
+    --radius:12px;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;}
+  body{
+    font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    background:var(--bg);color:var(--text);font-size:14px;
+  }
+  button{font:inherit;cursor:pointer;}
+  header{
+    position:sticky;top:0;z-index:10;
+    background:var(--charcoal);color:#fff;border-bottom:3px solid var(--orange);
+  }
+  .head-row{display:flex;align-items:center;gap:16px;padding:12px 24px;flex-wrap:wrap;}
+  .head-row h1{margin:0;font-size:19px;font-weight:800;letter-spacing:.2px;}
+  .head-row .sub{color:#C9C5C0;font-size:12.5px;font-weight:600;}
+  .grow{flex:1;}
+  .head-btn{
+    min-height:38px;padding:0 14px;border-radius:10px;
+    border:1px solid rgba(255,255,255,.3);background:transparent;color:#fff;font-weight:700;
+  }
+  .head-btn:hover{background:rgba(255,255,255,.1);}
+
+  .toolbar{display:flex;align-items:center;gap:10px;padding:14px 24px 0;flex-wrap:wrap;}
+  .toolbar input[type=search]{
+    flex:1;min-width:220px;max-width:420px;height:40px;padding:0 14px;
+    border:2px solid var(--line);border-radius:10px;background:var(--card);font-size:14px;
+  }
+  .toolbar input[type=search]:focus{outline:none;border-color:var(--orange);}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;}
+  .chips button{
+    height:36px;padding:0 14px;border-radius:18px;border:2px solid var(--line);
+    background:var(--card);color:var(--text);font-weight:700;font-size:13px;
+  }
+  .chips button.on{background:var(--charcoal);border-color:var(--charcoal);color:#fff;}
+  .chips button .n{color:var(--muted);font-weight:800;margin-left:4px;}
+  .chips button.on .n{color:#C9C5C0;}
+  .toolbar label.tog{display:flex;align-items:center;gap:6px;font-weight:700;font-size:13px;color:var(--muted);}
+
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;padding:14px 24px 0;}
+  .kpi{background:var(--card);border-radius:var(--radius);padding:12px 16px;border:1px solid var(--line);}
+  .kpi .v{font-size:24px;font-weight:800;}
+  .kpi .l{font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;}
+
+  main{padding:14px 24px 40px;}
+  .board{background:var(--card);border-radius:var(--radius);border:1px solid var(--line);overflow:hidden;}
+  .row-head,.job-row{
+    display:grid;
+    grid-template-columns:minmax(220px,1.6fr) 110px repeat(4,minmax(120px,1fr)) 120px;
+    gap:14px;align-items:center;padding:10px 16px;
+  }
+  .row-head{
+    background:#FAF9F7;border-bottom:1px solid var(--line);
+    font-size:11.5px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;
+    position:sticky;top:0;
+  }
+  .job{border-bottom:1px solid var(--line);}
+  .job:last-child{border-bottom:none;}
+  .job-row{cursor:pointer;}
+  .job-row:hover{background:#FBFAF8;}
+  .job.open .job-row{background:#FFF6F0;}
+  .jname .wo{font-weight:800;font-size:13px;color:var(--orange-dark);}
+  .jname .zone{font-weight:700;font-size:14.5px;line-height:1.25;}
+  .jname .meta{font-size:12px;color:var(--muted);margin-top:2px;}
+  .jname .chev{display:inline-block;width:14px;color:var(--muted);transition:transform .15s;}
+  .job.open .jname .chev{transform:rotate(90deg);}
+  .date{font-size:13px;font-weight:700;}
+  .date.late{color:var(--bad);}
+  .date small{display:block;font-size:11px;color:var(--muted);font-weight:600;}
+
+  .bar{display:flex;flex-direction:column;gap:4px;}
+  .bar .track{height:10px;border-radius:5px;background:var(--none);overflow:hidden;}
+  .bar .fill{height:100%;border-radius:5px;background:var(--amber);}
+  .bar.full .fill{background:var(--good);}
+  .bar .txt{font-size:12px;font-weight:700;color:var(--muted);}
+  .bar.full .txt{color:var(--good);}
+  .bar.part .txt{color:var(--amber);}
+  .bar.na .txt{color:#B5AFA8;font-weight:600;}
+  .last{font-size:12px;color:var(--muted);font-weight:600;}
+  .last b{display:block;color:var(--text);font-size:12.5px;}
+  .flag{display:inline-block;margin-top:3px;padding:1px 8px;border-radius:8px;background:var(--bad-bg);color:var(--bad);font-size:11px;font-weight:800;}
+
+  .detail{padding:4px 16px 18px 46px;background:#FFFCFA;}
+  .detail .loading,.detail .note{color:var(--muted);font-size:13px;padding:10px 0;}
+  .file{margin-top:14px;}
+  .file h3{margin:0 0 6px;font-size:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+  .file h3 .kind{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;padding:2px 8px;border-radius:6px;background:var(--none);color:var(--charcoal-2);}
+  .file h3 .sum{font-size:12px;color:var(--muted);font-weight:700;}
+  table{border-collapse:collapse;width:100%;font-size:13px;background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden;}
+  th,td{padding:6px 10px;text-align:left;border-bottom:1px solid var(--line);}
+  th{background:#FAF9F7;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);}
+  tr:last-child td{border-bottom:none;}
+  td.num,th.num{text-align:right;}
+  td.c{text-align:center;font-weight:800;border-radius:0;white-space:nowrap;}
+  td.c.done{background:var(--good-bg);color:var(--good);}
+  td.c.part{background:var(--amber-bg);color:var(--amber);}
+  td.c.zero{color:#B5AFA8;font-weight:600;}
+  .unopened{margin-top:14px;font-size:13px;}
+  .unopened li{color:var(--muted);}
+  .empty{padding:40px;text-align:center;color:var(--muted);}
+  .err{padding:14px 16px;margin:14px 24px 0;border-radius:10px;background:var(--bad-bg);color:var(--bad);font-weight:700;}
+
+  .setup{max-width:520px;margin:40px auto;background:var(--card);border-radius:var(--radius);padding:24px;border:1px solid var(--line);}
+  .setup h2{margin:0 0 8px;}
+  .setup p{color:var(--muted);margin:0 0 16px;}
+  .setup label{display:block;font-size:12px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin:12px 0 6px;}
+  .setup input{width:100%;height:42px;padding:0 12px;border:2px solid var(--line);border-radius:10px;font-size:14px;}
+  .setup button{margin-top:18px;width:100%;height:46px;border:none;border-radius:10px;background:var(--orange);color:#fff;font-weight:800;font-size:15px;}
+
+  @media (max-width: 1100px){
+    .row-head{display:none;}
+    .job-row{grid-template-columns:1fr 1fr;row-gap:10px;}
+    .jname{grid-column:1 / -1;}
+    .detail{padding-left:16px;}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="head-row">
+    <div>
+      <h1>Structural Operations Board</h1>
+      <div class="sub" id="updated">Loading&hellip;</div>
+    </div>
+    <div class="grow"></div>
+    <a class="head-btn" href="structural-checklist.html" style="display:inline-flex;align-items:center;text-decoration:none;">Open checklist app</a>
+    <button class="head-btn" id="btnRefresh">Refresh</button>
+  </div>
+</header>
+
+<div id="setup" class="setup" style="display:none;">
+  <h2>Connect to Smartsheet</h2>
+  <p>Same details as the tablets: the Worker URL and App Key from Settings in the checklist app. They're kept in this browser only.</p>
+  <label for="inUrl">Worker URL</label>
+  <input id="inUrl" placeholder="https://smartsheet-proxy.xxxx.workers.dev" autocomplete="off">
+  <label for="inKey">App Key</label>
+  <input id="inKey" type="password" placeholder="Paste app key here" autocomplete="off">
+  <button id="btnConnect">Connect</button>
+</div>
+
+<div id="boardWrap" style="display:none;">
+  <div class="toolbar">
+    <input type="search" id="search" placeholder="Search work order, zone, designer, finish&hellip;">
+    <div class="chips" id="chips"></div>
+    <label class="tog"><input type="checkbox" id="onlyOpen"> Only outstanding items in detail</label>
+  </div>
+  <div class="kpis" id="kpis"></div>
+  <div id="error"></div>
+  <main>
+    <div class="board">
+      <div class="row-head">
+        <div>Job</div><div>Deliver</div>
+        <div>Cut list</div><div>Plates / Plasma</div><div>Posts &amp; Beams</div><div>Fabricated</div>
+        <div>Last count</div>
+      </div>
+      <div id="jobs"><div class="empty">Loading jobs&hellip;</div></div>
+    </div>
+  </main>
+</div>
+
+<script>
+/* =========================================================================
+   CONFIG — same report, Worker and Supabase project as the tablet app.
+   ========================================================================= */
+const CONFIG = {
+  REPORT_ID: '4428779186245508',
+  EXCLUDED_ATTACHMENT_RE: /^(Cover Page|Pack Label|Mapping)|DETAILER[\s_\-]*REPORT/i,
+  IN_PROGRESS_ATTACHMENT_RE: /^IN PROGRESS[: ]/i,
+  CUTLIST_NAME_RE: /CUT[\s_\-]*LENGTHS?|JOB[\s_\-]*INFO[\s_\-]*FILE/i,
+  REFRESH_MS: 2 * 60 * 1000
+};
+const SUPABASE_URL = 'https://vrhapkrtbxcccmbnjkco.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_i-ed9yHRmRJWywa5PqEMuQ_INMTnrrl';
+
+// Stage ids are what ss_counts stores; keep them in step with the app.
+const STAGES = [
+  { id: 'cut',    label: 'Cut list',        kind: 'cutlist' },
+  { id: 'plates', label: 'Plates / Plasma', kind: 'drawings' },
+  { id: 'beams',  label: 'Posts & Beams',   kind: 'drawings' },
+  { id: 'fab',    label: 'Fabricated',      kind: 'drawings' }
+];
+
+/* =========================================================================
+   PROGRESS — DOM-free, tested in test/board.mjs
+   ========================================================================= */
+// files: ss_files_latest rows for one job; counts: ss_counts_latest rows.
+// Totals are pieces (sum of quantities), each count capped at its item's qty.
+function jobProgress(files, counts){
+  const byFile = {};
+  (counts || []).forEach(c => {
+    const f = byFile[c.file_name] || (byFile[c.file_name] = {});
+    (f[c.stage] || (f[c.stage] = {}))[c.item_key] = c.count;
+  });
+  const stages = {};
+  STAGES.forEach(s => { stages[s.id] = { done: 0, total: 0, items: 0, itemsDone: 0 }; });
+  const outFiles = (files || []).map(f => {
+    const fc = byFile[f.file_name] || {};
+    const items = (f.items || []).map(it => {
+      const got = {};
+      STAGES.filter(s => s.kind === f.kind).forEach(s => {
+        const n = Math.min(it.qty, (fc[s.id] && fc[s.id][it.key]) || 0);
+        got[s.id] = n;
+        const st = stages[s.id];
+        st.total += it.qty; st.done += n; st.items += 1; if(n >= it.qty) st.itemsDone += 1;
+      });
+      return Object.assign({}, it, { got });
+    });
+    return { name: f.file_name, kind: f.kind, items };
+  });
+  let last = null;
+  (counts || []).forEach(c => { if(c.created_at && (!last || c.created_at > last)) last = c.created_at; });
+  const any = STAGES.some(s => stages[s.id].done > 0);
+  const fab = stages.fab;
+  const status = fab.total > 0 && fab.done >= fab.total ? 'fabricated' : any ? 'progress' : 'notstarted';
+  return { files: outFiles, stages, last, status };
+}
+
+function pct(st){ return st.total ? Math.round(100 * st.done / st.total) : 0; }
+
+// "5 min ago", "2:14 pm", "Yesterday 2:14 pm", "Tue 9 Dec": 12-hour clock,
+// like the other Austruss apps.
+function relTime(iso, now){
+  if(!iso) return '';
+  const d = new Date(iso); now = now || new Date();
+  if(isNaN(d)) return '';
+  const mins = Math.round((now - d) / 60000);
+  const time = d.toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit', hour12: true });
+  if(mins < 1) return 'just now';
+  if(mins < 60) return mins + ' min ago';
+  const day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((day(now) - day(d)) / 86400000);
+  if(days === 0) return time;
+  if(days === 1) return 'Yesterday ' + time;
+  return d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+function classifyAttachments(attachments){
+  return (attachments || [])
+    .filter(a => /\.pdf$/i.test(a.name || '') || /pdf/i.test(a.mimeType || ''))
+    .filter(a => !CONFIG.EXCLUDED_ATTACHMENT_RE.test(a.name || ''))
+    .filter(a => !CONFIG.IN_PROGRESS_ATTACHMENT_RE.test(a.name || ''))
+    .map(a => ({ id: a.id, name: a.name, kind: CONFIG.CUTLIST_NAME_RE.test(a.name) ? 'cutlist' : 'drawings' }));
+}
+
+/* =========================================================================
+   DATA
+   ========================================================================= */
+const Store = {
+  getWorkerUrl(){ return (localStorage.getItem('ssc_worker_url') || localStorage.getItem('fc_worker_url') || '').replace(/\/+$/, ''); },
+  getAppKey(){ return localStorage.getItem('ssc_app_key') || localStorage.getItem('fc_app_key') || ''; },
+  set(u, k){ localStorage.setItem('ssc_worker_url', u.replace(/\/+$/, '')); localStorage.setItem('ssc_app_key', k); }
+};
+
+async function ssGet(path){
+  const res = await fetch(Store.getWorkerUrl() + '/api' + path, { headers: { 'X-App-Key': Store.getAppKey() } });
+  const body = await res.json().catch(() => ({}));
+  if(!res.ok) throw new Error('Smartsheet error ' + res.status + ': ' + (body.message || body.error || ''));
+  return body;
+}
+
+async function getJobs(){
+  const data = await ssGet('/reports/' + CONFIG.REPORT_ID + '?pageSize=500');
+  const col = {};
+  (data.columns || []).forEach(c => { col[c.title] = c.virtualId; });
+  const cell = (row, t) => (row.cells || []).find(c => c.virtualColumnId === col[t]);
+  const val = (row, t) => { const c = cell(row, t); return c ? (c.value != null ? c.value : (c.displayValue || '')) : ''; };
+  const disp = (row, t) => { const c = cell(row, t); return c ? (c.displayValue || c.value || '') : ''; };
+  return (data.rows || []).map(row => ({
+    rowId: row.id, sheetId: row.sheetId,
+    workOrderId: val(row, 'Primary') || '',
+    zone: val(row, 'Project & Zone Number') || '(no zone)',
+    complete: val(row, 'Complete') || 'Not Started',
+    targetDelivery: val(row, 'Target Delivery Date') || null,
+    endDate: val(row, 'Scheduled End Date') || null,
+    designer: disp(row, 'Designer') || '',
+    itemTypes: disp(row, 'Types of Items') || '',
+    finishes: disp(row, 'Finishes') || '',
+    totalWeightKg: val(row, 'Total Weight (kg)') || null
+  })).filter(j => j.complete !== 'Complete');
+}
+
+const sbHeaders = { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + SUPABASE_ANON_KEY };
+async function sbSelectAll(query){
+  const PAGE = 1000;
+  let out = [];
+  for(let offset = 0; offset < 200000; offset += PAGE){
+    const res = await fetch(SUPABASE_URL + '/rest/v1/' + query + '&limit=' + PAGE + '&offset=' + offset, { headers: sbHeaders });
+    if(!res.ok) throw new Error('Supabase ' + res.status + ': ' + (await res.text().catch(() => '')).slice(0, 160));
+    const rows = await res.json();
+    if(!Array.isArray(rows)) break;
+    out = out.concat(rows);
+    if(rows.length < PAGE) break;
+  }
+  return out;
+}
+// PostgREST in-list of work order ids, a chunk at a time to keep URLs short.
+async function forJobs(wos, build){
+  let out = [];
+  for(let i = 0; i < wos.length; i += 40){
+    const list = wos.slice(i, i + 40).map(w => '"' + String(w).replace(/"/g, '') + '"').join(',');
+    out = out.concat(await sbSelectAll(build(encodeURIComponent('(' + list + ')'))));
+  }
+  return out;
+}
+
+/* =========================================================================
+   UI
+   ========================================================================= */
+const State = { jobs: [], progress: {}, issues: {}, filter: 'all', term: '', open: new Set(), attachments: {}, loadedAt: null };
+
+function escapeHtml(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+async function load(){
+  const btn = document.getElementById('btnRefresh');
+  btn.disabled = true;
+  document.getElementById('error').innerHTML = '';
+  try{
+    const jobs = await getJobs();
+    const wos = jobs.map(j => j.workOrderId).filter(Boolean);
+    const [files, counts, issues] = await Promise.all([
+      forJobs(wos, l => 'ss_files_latest?work_order_id=in.' + l + '&select=work_order_id,file_name,kind,items&order=id.asc'),
+      forJobs(wos, l => 'ss_counts_latest?work_order_id=in.' + l + '&select=work_order_id,file_name,stage,item_key,count,created_at&order=id.asc'),
+      forJobs(wos, l => 'ss_issues?work_order_id=in.' + l + '&select=work_order_id,file_name,mark&order=id.asc').catch(() => [])
+    ]);
+    const group = rows => rows.reduce((m, r) => ((m[r.work_order_id] = m[r.work_order_id] || []).push(r), m), {});
+    const f = group(files), c = group(counts), iss = group(issues);
+    State.jobs = jobs;
+    State.progress = {};
+    State.issues = {};
+    jobs.forEach(j => {
+      State.progress[j.workOrderId] = jobProgress(f[j.workOrderId] || [], c[j.workOrderId] || []);
+      State.issues[j.workOrderId] = iss[j.workOrderId] || [];
+    });
+    State.loadedAt = new Date();
+    render();
+  }catch(e){
+    document.getElementById('error').innerHTML = '<div class="err">Couldn’t load the board: ' + escapeHtml(e.message) + '</div>';
+    if(!State.jobs.length) document.getElementById('jobs').innerHTML = '<div class="empty">No data.</div>';
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+function matches(j){
+  const t = State.term.trim().toLowerCase();
+  if(!t) return true;
+  const hay = [j.workOrderId, j.zone, j.designer, j.itemTypes, j.finishes].join(' ').toLowerCase();
+  return t.split(/\s+/).every(w => hay.includes(w));
+}
+
+function render(){
+  document.getElementById('updated').textContent = State.loadedAt
+    ? 'Updated ' + State.loadedAt.toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit', hour12: true }) + ' · refreshes every 2 min'
+    : '';
+  const prog = j => State.progress[j.workOrderId];
+  const searched = State.jobs.filter(matches);
+  const counts = { all: searched.length, notstarted: 0, progress: 0, fabricated: 0 };
+  searched.forEach(j => { counts[prog(j).status]++; });
+  const chips = [['all', 'All'], ['notstarted', 'Not started'], ['progress', 'In progress'], ['fabricated', 'Fabricated']];
+  document.getElementById('chips').innerHTML = chips.map(([k, l]) =>
+    '<button data-f="' + k + '" class="' + (State.filter === k ? 'on' : '') + '">' + l + '<span class="n">' + counts[k] + '</span></button>').join('');
+  document.querySelectorAll('#chips button').forEach(b => b.onclick = () => { State.filter = b.dataset.f; render(); });
+
+  // Pieces across every scheduled job, per stage.
+  const tot = {};
+  STAGES.forEach(s => { tot[s.id] = { done: 0, total: 0 }; });
+  State.jobs.forEach(j => STAGES.forEach(s => { tot[s.id].done += prog(j).stages[s.id].done; tot[s.id].total += prog(j).stages[s.id].total; }));
+  document.getElementById('kpis').innerHTML =
+    '<div class="kpi"><div class="v">' + State.jobs.length + '</div><div class="l">Jobs scheduled</div></div>' +
+    STAGES.map(s => '<div class="kpi"><div class="v">' + (tot[s.id].total ? pct(tot[s.id]) + '%' : '—') + '</div>' +
+      '<div class="l">' + escapeHtml(s.label) + ' &middot; ' + tot[s.id].done + ' / ' + tot[s.id].total + ' pcs</div></div>').join('');
+
+  const visible = searched.filter(j => State.filter === 'all' || prog(j).status === State.filter);
+  const el = document.getElementById('jobs');
+  if(!visible.length){ el.innerHTML = '<div class="empty">No jobs match.</div>'; return; }
+  el.innerHTML = visible.map(jobHtml).join('');
+  el.querySelectorAll('.job-row').forEach(r => r.onclick = () => toggle(r.parentElement.dataset.wo));
+  visible.forEach(j => { if(State.open.has(j.workOrderId)) renderDetail(j); });
+}
+
+function barHtml(st){
+  if(!st.total) return '<div class="bar na"><div class="track"></div><div class="txt">—</div></div>';
+  const p = pct(st);
+  const cls = st.done >= st.total ? 'full' : st.done ? 'part' : '';
+  return '<div class="bar ' + cls + '"><div class="track"><div class="fill" style="width:' + p + '%"></div></div>' +
+    '<div class="txt">' + st.done + ' / ' + st.total + ' pcs &middot; ' + p + '%</div></div>';
+}
+
+function dateHtml(j){
+  const d = j.targetDelivery || j.endDate;
+  if(!d) return '<div class="date">—</div>';
+  const late = new Date(d + 'T23:59:59') < new Date();
+  return '<div class="date' + (late ? ' late' : '') + '">' +
+    escapeHtml(new Date(d + 'T00:00:00').toLocaleDateString('en-AU', { day: 'numeric', month: 'short' })) +
+    '<small>' + (j.targetDelivery ? 'Target delivery' : 'Scheduled end') + '</small></div>';
+}
+
+function jobHtml(j){
+  const p = State.progress[j.workOrderId];
+  const issues = State.issues[j.workOrderId] || [];
+  const filesRead = p.files.length;
+  return '<div class="job' + (State.open.has(j.workOrderId) ? ' open' : '') + '" data-wo="' + escapeHtml(j.workOrderId) + '">' +
+    '<div class="job-row">' +
+      '<div class="jname"><div class="wo"><span class="chev">&#9656;</span> ' + escapeHtml(j.workOrderId) + '</div>' +
+        '<div class="zone">' + escapeHtml(j.zone) + '</div>' +
+        '<div class="meta">' + [j.designer, j.totalWeightKg ? Math.round(j.totalWeightKg) + ' kg' : '',
+          filesRead ? filesRead + ' file' + (filesRead === 1 ? '' : 's') + ' opened' : 'No files opened on a tablet yet']
+          .filter(Boolean).map(escapeHtml).join(' &middot; ') + '</div>' +
+        (issues.length ? '<span class="flag">&#9873; ' + issues.length + ' issue' + (issues.length === 1 ? '' : 's') + '</span>' : '') +
+      '</div>' +
+      dateHtml(j) +
+      STAGES.map(s => barHtml(p.stages[s.id])).join('') +
+      '<div class="last">' + (p.last ? '<b>' + escapeHtml(relTime(p.last)) + '</b>last count' : 'No counts yet') + '</div>' +
+    '</div>' +
+    (State.open.has(j.workOrderId) ? '<div class="detail"><div class="loading">Loading&hellip;</div></div>' : '') +
+  '</div>';
+}
+
+function toggle(wo){
+  if(State.open.has(wo)) State.open.delete(wo); else State.open.add(wo);
+  render();
+}
+
+function cellHtml(n, qty){
+  const cls = n >= qty ? 'done' : n > 0 ? 'part' : 'zero';
+  return '<td class="c ' + cls + '">' + n + ' / ' + qty + '</td>';
+}
+
+async function renderDetail(j){
+  const host = document.querySelector('.job[data-wo="' + CSS.escape(j.workOrderId) + '"] .detail');
+  if(!host) return;
+  const p = State.progress[j.workOrderId];
+  const onlyOpen = document.getElementById('onlyOpen').checked;
+  const issueCount = {};
+  (State.issues[j.workOrderId] || []).forEach(i => { const k = i.file_name + '|' + i.mark; issueCount[k] = (issueCount[k] || 0) + 1; });
+  const flag = (file, it) => { const n = issueCount[file + '|' + (it.mark || it.label)] || 0; return n ? '<span class="flag">&#9873; ' + n + '</span>' : ''; };
+
+  let html = '';
+  if(!p.files.length) html += '<div class="note">Nobody has opened this job’s files on a tablet yet, so there’s nothing to total.</div>';
+  p.files.forEach(f => {
+    const stages = STAGES.filter(s => s.kind === f.kind);
+    const outstanding = it => stages.some(s => it.got[s.id] < it.qty);
+    const items = onlyOpen ? f.items.filter(outstanding) : f.items;
+    const sum = stages.map(s => {
+      const d = f.items.filter(it => it.got[s.id] >= it.qty).length;
+      return s.label + ' ' + d + '/' + f.items.length;
+    }).join(' · ');
+    html += '<div class="file"><h3>' + escapeHtml(f.name.replace(/\.pdf$/i, '')) +
+      '<span class="kind">' + (f.kind === 'cutlist' ? 'Cut list' : 'Drawings') + '</span>' +
+      '<span class="sum">' + escapeHtml(sum) + '</span></h3>';
+    if(!items.length){ html += '<div class="note">' + (onlyOpen ? 'Everything in this file is done.' : 'No items read from this file.') + '</div></div>'; return; }
+    if(f.kind === 'cutlist'){
+      html += '<table><thead><tr><th>Mark</th><th>Description</th><th>Size</th><th class="num">Length</th><th class="num">Qty</th><th>Cut</th><th></th></tr></thead><tbody>' +
+        items.map(it => '<tr><td><b>' + escapeHtml(it.label || it.mark) + '</b></td><td>' + escapeHtml(it.desc) + '</td><td>' + escapeHtml(it.size) + '</td>' +
+          '<td class="num">' + (it.lengthMm ? it.lengthMm + ' mm' : '') + '</td><td class="num">' + it.qty + '</td>' +
+          cellHtml(it.got.cut, it.qty) + '<td>' + flag(f.name, it) + '</td></tr>').join('') + '</tbody></table>';
+    } else {
+      html += '<table><thead><tr><th class="num">Page</th><th>Mark</th><th class="num">Qty</th>' +
+        stages.map(s => '<th>' + escapeHtml(s.label) + '</th>').join('') + '<th></th></tr></thead><tbody>' +
+        items.map(it => '<tr><td class="num">' + it.page + '</td><td><b>' + escapeHtml(it.label || it.mark || ('Page ' + it.page)) + '</b></td><td class="num">' + it.qty + '</td>' +
+          stages.map(s => cellHtml(it.got[s.id], it.qty)).join('') + '<td>' + flag(f.name, it) + '</td></tr>').join('') + '</tbody></table>';
+    }
+    html += '</div>';
+  });
+  html += '<div class="unopened" id="unopened-' + escapeHtml(j.workOrderId) + '"></div>';
+  host.innerHTML = html;
+
+  // Files on the row nobody has opened: their items aren't in the totals.
+  try{
+    if(!State.attachments[j.workOrderId]){
+      const data = await ssGet('/sheets/' + j.sheetId + '/rows/' + j.rowId + '/attachments?includeAll=true');
+      State.attachments[j.workOrderId] = classifyAttachments((data.data || []).filter(a => a.attachmentType === 'FILE'));
+    }
+    const read = new Set(p.files.map(f => f.name));
+    const missing = State.attachments[j.workOrderId].filter(a => !read.has(a.name));
+    const box = host.querySelector('.unopened');
+    if(box && missing.length) box.innerHTML = '<b>Not opened on a tablet yet</b> (not in the totals):<ul>' +
+      missing.map(a => '<li>' + escapeHtml(a.name.replace(/\.pdf$/i, '')) + ' &middot; ' + (a.kind === 'cutlist' ? 'cut list' : 'drawings') + '</li>').join('') + '</ul>';
+  }catch(e){ /* the list of unopened files is a nice-to-have */ }
+}
+
+document.getElementById('search').addEventListener('input', e => { State.term = e.target.value; render(); });
+document.getElementById('onlyOpen').addEventListener('change', render);
+document.getElementById('btnRefresh').addEventListener('click', () => { State.attachments = {}; load(); });
+document.getElementById('btnConnect').addEventListener('click', () => {
+  const u = document.getElementById('inUrl').value.trim(), k = document.getElementById('inKey').value.trim();
+  if(!u || !k) return;
+  Store.set(u, k);
+  start();
+});
+
+let timer = null;
+function start(){
+  const ok = Store.getWorkerUrl() && Store.getAppKey();
+  document.getElementById('setup').style.display = ok ? 'none' : 'block';
+  document.getElementById('boardWrap').style.display = ok ? 'block' : 'none';
+  if(!ok){ document.getElementById('updated').textContent = 'Not connected'; return; }
+  load();
+  clearInterval(timer);
+  timer = setInterval(load, CONFIG.REFRESH_MS);
+}
+start();
+</script>
+</body>
+</html>

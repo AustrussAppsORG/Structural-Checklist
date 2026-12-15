@@ -13,8 +13,6 @@
 
 <!-- pdf.js (UMD build) -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-<!-- pdf-lib (UMD build) -->
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
 
 <style>
   :root{
@@ -81,6 +79,17 @@
     width:44px;height:44px;border-radius:10px;
   }
   #topbar button.icon-btn:active{background:rgba(255,255,255,.15);}
+  /* Sync state of the counts: green when everything is in Supabase, orange
+     while taps wait in the outbox. Tapping it retries. */
+  #syncPill{
+    display:none;align-items:center;gap:6px;flex-shrink:0;
+    min-height:36px;padding:0 12px;border-radius:18px;
+    border:1px solid rgba(255,255,255,.3);background:transparent;color:#fff;
+    font-size:12.5px;font-weight:700;
+  }
+  #syncPill .dot{width:9px;height:9px;border-radius:50%;background:#5FD07A;}
+  #syncPill.pending .dot{background:var(--orange);}
+  #syncPill.offline .dot{background:var(--bad);}
   #jobHeader{
     font-size:13px;color:#EDE9E4;opacity:.85;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
@@ -569,10 +578,10 @@
   #counterPanel .cp-issue.has-issue{background:#8E3A32;border-color:#C2483C;}
   #counterPanel .cp-issue:active{background:rgba(255,255,255,.15);}
 
-  #drawingsToolbar #btnDrawSave{
+  #drawingsToolbar #btnDrawEnd{
     flex:1;background:var(--orange);
   }
-  #drawingsToolbar #btnDrawSave:active{background:var(--orange-dark);}
+  #drawingsToolbar #btnDrawEnd:active{background:var(--orange-dark);}
 
   /* Page grid done states */
   .page-grid button.pdone{border-color:var(--good);background:var(--good-bg);}
@@ -685,6 +694,7 @@
       <div class="brand" id="brandLabel">Structural Checklist</div>
       <div id="jobHeader"></div>
     </div>
+    <button id="syncPill" title="Counts sync"><span class="dot"></span><span id="syncPillText">Saved</span></button>
     <button class="icon-btn" id="btnWorkRecord" style="display:none;" title="Open Work Record">&#128279;</button>
     <button class="icon-btn" id="btnSettings">&#9881;</button>
   </div>
@@ -740,7 +750,7 @@
         </div>
         <div id="filesSummary">
           <div class="count"><span class="n" id="jobDoneCount">0</span> / <span id="jobTotalCount">0</span> items done across opened files</div>
-          <button class="btn" style="width:auto;min-height:40px;padding:0 16px;font-size:13px;" id="btnSaveProgressFiles">Save Progress</button>
+          <button class="btn" style="width:auto;min-height:40px;padding:0 16px;font-size:13px;display:none;" id="btnEndSessionFiles">End Session</button>
         </div>
         <div id="checkBar"></div>
       </div>
@@ -764,7 +774,7 @@
       <div id="reportHeader">
         <div id="reportSummary">
           <div class="count"><span class="n" id="doneCount">0</span> / <span id="totalCount">0</span> marks &middot; <span class="n" id="pieceDoneCount">0</span> / <span id="pieceTotalCount">0</span> pcs</div>
-          <button class="btn" style="width:auto;min-height:40px;padding:0 16px;font-size:13px;" id="btnSaveProgress">Save Progress</button>
+          <button class="btn" style="width:auto;min-height:40px;padding:0 16px;font-size:13px;display:none;" id="btnEndSession">End Session</button>
         </div>
         <div id="searchBar">
           <input type="text" id="searchInput" placeholder="Search mark, size or finish..." autocomplete="off">
@@ -798,7 +808,7 @@
         <button id="btnPagePrev">&#8249; Prev</button>
         <button id="btnPageJump"></button>
         <button id="btnPageNext">Next &#8250;</button>
-        <button id="btnDrawSave">Save</button>
+        <button id="btnDrawEnd" style="display:none;">End Session</button>
       </div>
     </div>
 
@@ -872,7 +882,6 @@ const CONFIG = {
   // completed rows), and the sheet holds every type, so that list does filter
   // by Work Order Type. The Scheduled list still doesn't need to.
   JOB_TYPE: 'Structural',
-  UPLOAD_CAP_BYTES: 30 * 1024 * 1024,
   // Auto-generated attachments the bay never works from. Detailer reports are
   // weight summaries; the guys check off from the drawings instead.
   EXCLUDED_ATTACHMENT_RE: /^(Cover Page|Pack Label|Mapping)|DETAILER[\s_\-]*REPORT/i,
@@ -953,6 +962,16 @@ const Store = {
    TOAST
    ========================================================================= */
 let toastTimer = null;
+// Shown while a job is open: Saved, N to sync, or Offline.
+function updateSyncPill(){
+  const pill = document.getElementById('syncPill');
+  if(!pill) return;
+  const n = Outbox.get().length;
+  pill.style.display = AppState.currentJob || n ? 'flex' : 'none';
+  pill.classList.toggle('pending', n > 0);
+  pill.classList.toggle('offline', n > 0 && AppState.countsOffline);
+  document.getElementById('syncPillText').textContent = n ? n + ' to sync' : AppState.countsOffline ? 'Offline' : 'Saved';
+}
 function toast(msg, kind){
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -993,23 +1012,6 @@ async function downloadAttachmentBytes(sheetId, attachmentId){
 
 // Raw bytes, exact headers are set by the Worker (Content-Type,
 // Content-Length, Content-Disposition). Not multipart, not JSON, not base64.
-async function uploadAttachmentBytes(sheetId, {rowId, attachmentId, filename, mode}, bytes){
-  if(bytes.byteLength > CONFIG.UPLOAD_CAP_BYTES){
-    throw new Error('File is over Smartsheet\'s 30MB API upload limit');
-  }
-  const workerUrl = Store.getWorkerUrl();
-  const params = new URLSearchParams({ sheetId, filename, mode: mode || 'new' });
-  if(rowId) params.set('rowId', rowId);
-  if(attachmentId) params.set('attachmentId', attachmentId);
-  const res = await fetch(workerUrl + '/upload?' + params.toString(), {
-    method: 'POST',
-    headers: { 'X-App-Key': Store.getAppKey(), 'X-Content-Type': 'application/pdf' },
-    body: bytes
-  });
-  const body = await res.json().catch(()=> ({}));
-  if(!res.ok) throw new Error('Upload failed: ' + (body.message || body.error || res.status));
-  return body;
-}
 
 /* =========================================================================
    SUPABASE — called directly (its REST API sends CORS headers). Same project
@@ -1096,6 +1098,150 @@ async function addIssue(fields){
     const body = await res.text().catch(()=> '');
     throw new Error('Could not save issue (' + res.status + '): ' + body.slice(0,200));
   }
+}
+
+/* ---------------------------------------------------------------------------
+   COUNTS IN SUPABASE. Every tap appends a row to ss_counts (absolute count,
+   latest row wins), and what a tablet read from each file goes to ss_files.
+   Nothing is uploaded to Smartsheet any more: re-versioning attachments on
+   every save was slowing the sheet down. Both tables are append-only.
+
+   Writes go through an outbox in localStorage so a tap made with no Wi-Fi
+   isn't lost: it waits there and is sent on the next flush. The outbox is a
+   queue of unsent writes, not a copy of the truth.
+   --------------------------------------------------------------------------- */
+const COUNT_STAGE_CUT = 'cut';
+// One stage per count: 'cut' on a cut list, the drawing check otherwise.
+function stageOfKey(kind, key){
+  if(kind !== 'drawings') return { stage: COUNT_STAGE_CUT, item: key };
+  const i = key.indexOf(':');
+  return { stage: key.slice(0, i), item: key.slice(i + 1) };
+}
+function keyOfStage(stage, item){ return stage === COUNT_STAGE_CUT ? item : checkKey(stage, item); }
+
+// Latest counts rows -> { fileName: { countKey: n } }, zeros left out.
+function countsFromRows(rows){
+  const out = {};
+  (rows || []).forEach(r => {
+    if(!out[r.file_name]) out[r.file_name] = {};
+    if(r.count > 0) out[r.file_name][keyOfStage(r.stage, r.item_key)] = r.count;
+  });
+  return out;
+}
+
+// What the Operations Board needs from a parsed file: each item's key, mark
+// and quantity, and enough to describe it. Small on purpose: no positions.
+function fileItemsSummary(parsed){
+  if(!parsed) return [];
+  if(parsed.kind === 'cutlist') return parsed.rows.map(r => ({
+    key: r.key, mark: r.mark, label: r.label, qty: r.qty,
+    desc: r.desc || '', size: r.size || '', lengthMm: r.lengthMm || null, page: r.page }));
+  return parsed.pages.map(p => ({
+    key: p.key, mark: p.mark || null, label: p.label, qty: p.qty, page: p.page,
+    lengthMm: p.lengthMm || null, weightKg: p.weightKg || null }));
+}
+
+function deviceId(){
+  let d = localStorage.getItem('ssc_device');
+  if(!d){ d = 'tab-' + Math.random().toString(36).slice(2, 10); localStorage.setItem('ssc_device', d); }
+  return d;
+}
+
+const Outbox = {
+  get(){ try{ return JSON.parse(localStorage.getItem('ssc_outbox') || '[]'); }catch(e){ return []; } },
+  set(a){ localStorage.setItem('ssc_outbox', JSON.stringify(a)); },
+  // Rows rejected outright (a 4xx that retrying won't fix) are parked here so
+  // they don't block everything queued behind them.
+  park(items){
+    let a = [];
+    try{ a = JSON.parse(localStorage.getItem('ssc_outbox_failed') || '[]'); }catch(e){}
+    localStorage.setItem('ssc_outbox_failed', JSON.stringify(a.concat(items).slice(-500)));
+  }
+};
+
+async function sbInsert(table, rows){
+  const res = await fetch(SUPABASE_URL + '/rest/v1/' + table, {
+    method: 'POST',
+    headers: supabaseHeaders({ 'Content-Type': 'application/json', 'Prefer': 'return=minimal' }),
+    body: JSON.stringify(rows)
+  });
+  if(!res.ok){
+    const body = await res.text().catch(()=> '');
+    const err = new Error(table + ' save failed (' + res.status + '): ' + body.slice(0, 200));
+    err.status = res.status;
+    throw err;
+  }
+}
+
+// Every row of a PostgREST query, a page at a time (it caps a response at
+// 1000 rows).
+async function sbSelectAll(query){
+  const PAGE = 1000;
+  let out = [];
+  for(let offset = 0; offset < 100000; offset += PAGE){
+    const res = await fetch(SUPABASE_URL + '/rest/v1/' + query + '&limit=' + PAGE + '&offset=' + offset, { headers: supabaseHeaders() });
+    if(!res.ok){
+      const body = await res.text().catch(()=> '');
+      throw new Error('Could not load from Supabase (' + res.status + '): ' + body.slice(0, 200));
+    }
+    const rows = await res.json();
+    if(!Array.isArray(rows)) break;
+    out = out.concat(rows);
+    if(rows.length < PAGE) break;
+  }
+  return out;
+}
+
+function getJobCountRows(workOrderId){
+  return sbSelectAll('ss_counts_latest?work_order_id=eq.' + encodeURIComponent(workOrderId) +
+    '&select=file_name,stage,item_key,count&order=id.asc');
+}
+function getJobFileRows(workOrderId){
+  return sbSelectAll('ss_files_latest?work_order_id=eq.' + encodeURIComponent(workOrderId) +
+    '&select=file_name,kind,items,source_id,skip_id&order=id.asc');
+}
+
+function queueRows(table, rows){
+  const box = Outbox.get();
+  rows.forEach(row => box.push({ table, row }));
+  Outbox.set(box);
+  if(typeof updateSyncPill === 'function') updateSyncPill();
+  return flushOutbox();
+}
+
+// Sends the outbox in order, a table's run of rows per request. Stops at the
+// first network failure and leaves the rest for next time.
+let outboxFlushing = null;
+function flushOutbox(){
+  if(outboxFlushing) return outboxFlushing;
+  outboxFlushing = (async () => {
+    for(let guard = 0; guard < 1000; guard++){
+      const box = Outbox.get();
+      if(!box.length) break;
+      const batch = [];
+      for(const x of box){ if(x.table !== box[0].table || batch.length >= 200) break; batch.push(x); }
+      try{
+        await sbInsert(batch[0].table, batch.map(x => x.row));
+      }catch(e){
+        const permanent = e.status >= 400 && e.status < 500 && ![401, 403, 408, 429].includes(e.status);
+        if(!permanent) break;
+        console.error(e);
+        Outbox.park(batch);
+      }
+      // Rows queued meanwhile were appended, so the sent ones are still first.
+      Outbox.set(Outbox.get().slice(batch.length));
+    }
+  })().finally(() => {
+    outboxFlushing = null;
+    if(typeof updateSyncPill === 'function') updateSyncPill();
+  });
+  return outboxFlushing;
+}
+
+// Unsent rows for one job, so a refresh from the server doesn't undo taps
+// still waiting in the outbox.
+function pendingCountRows(workOrderId){
+  return Outbox.get().filter(x => x.table === 'ss_counts' && x.row.work_order_id === workOrderId).map(x => x.row);
 }
 
 /* =========================================================================
@@ -1200,15 +1346,6 @@ async function getAttachmentVersions(sheetId, attachmentId){
   return data.data || [];
 }
 
-// Re-resolve the live attachment ID immediately before writing: a version
-// bump changes it, so an ID fetched earlier must never be reused.
-async function resolveLiveAttachment(sheetId, rowId, name){
-  const attachments = await getRowAttachments(sheetId, rowId);
-  const matches = attachments.filter(a => a.name === name);
-  if(!matches.length) return null;
-  matches.sort((a,b) => (a.createdAt||'').localeCompare(b.createdAt||''));
-  return matches[matches.length - 1];
-}
 
 // Files the bay works from: PDFs that aren't auto-generated cover/label/mapping
 // sheets and aren't our own IN PROGRESS uploads.
@@ -1224,22 +1361,20 @@ function classifyAttachments(attachments){
 }
 
 // ---- Versions ---------------------------------------------------------------
-// Save Progress uploads the marked-up copy as a new version of the original
-// attachment. The app must then never count against its own markup: parsing
-// it would read the stamps back as text, and the next save would stack new
-// marks on old ones. So the app always works from a clean drawing version.
+// The app no longer uploads anything (counts are in Supabase), but until Dec
+// 2026 Save Progress uploaded a marked-up copy as a new version of each file,
+// and those versions are still in Smartsheet. The app must never count
+// against one: parsing it would read the stamps back as text. So it always
+// works from a clean drawing version.
 //
-// App saves always come from the Worker's Smartsheet account; designers upload
+// Those saves came from the Worker's Smartsheet account; designers upload
 // revisions from their own logins. That's how the two are told apart. Each
-// markup also carries PDF keywords naming the clean version it was drawn from
-// (and any newer revision the team chose not to switch to).
+// old markup also carries PDF keywords (austruss-ssc-markup ssc-source:<id>
+// [ssc-skip:<id>]) naming the clean version it was drawn from and any newer
+// revision the team chose not to switch to. Today that note is kept in
+// ss_files (source_id, skip_id); the keywords are only read for jobs counted
+// before the move.
 const MARKUP_TAG = 'austruss-ssc-markup';
-function markupKeywords(note){
-  note = note || {};
-  return [MARKUP_TAG]
-    .concat(note.sourceId ? ['ssc-source:' + note.sourceId] : [])
-    .concat(note.skipId ? ['ssc-skip:' + note.skipId] : []);
-}
 function parseMarkupKeywords(keywords){
   const s = String(keywords || '');
   if(s.indexOf(MARKUP_TAG) === -1) return null;
@@ -1566,79 +1701,6 @@ async function buildDrawingIndex(pdfDoc){
 }
 
 /* =========================================================================
-   PDF ANNOTATION (pdf-lib) — marked-up copies uploaded on Save Progress.
-   ========================================================================= */
-async function annotateCutListPdf(originalBytes, rows, counts){
-  const { PDFDocument, rgb, degrees, StandardFonts } = PDFLib;
-  const pdfDoc = await PDFDocument.load(originalBytes);
-  const pages = pdfDoc.getPages();
-  const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-
-  rows.forEach(r => {
-    const n = counts[r.key] || 0;
-    if(n <= 0) return;
-    const page = pages[r.page - 1];
-    if(!page) return;
-    const done = n >= r.qty;
-    const fill = done ? rgb(0.83, 0.93, 0.84) : rgb(1.0, 0.93, 0.80);
-    const ink  = done ? rgb(0.15, 0.45, 0.20) : rgb(0.65, 0.40, 0.05);
-    const text = (done ? 'DONE ' : '') + n + '/' + r.qty;
-    const { width, height } = page.getSize();
-    const rot = ((page.getRotation().angle % 360) + 360) % 360;
-
-    if(rot === 90){
-      // Rows run along the PDF x axis on a rotated page: the band is vertical
-      // in raw space and text is rotated to read with the page.
-      page.drawRectangle({ x: r.rawX - 10, y: 20, width: 13, height: height - 40, color: fill, opacity: 0.35 });
-      const tx = r.commentRaw ? r.commentRaw.rawY + 4 : height - 200;
-      page.drawText(text, { x: r.rawX - 1, y: tx, size: 8, font, color: ink, rotate: degrees(90) });
-    } else if(rot === 270){
-      page.drawRectangle({ x: r.rawX - 3, y: 20, width: 13, height: height - 40, color: fill, opacity: 0.35 });
-      page.drawText(text, { x: r.rawX + 9, y: height - 40, size: 8, font, color: ink, rotate: degrees(270) });
-    } else {
-      page.drawRectangle({ x: 20, y: r.rawY - 3, width: width - 40, height: 13, color: fill, opacity: 0.35 });
-      const tx = r.commentRaw ? r.commentRaw.rawX + 4 : width - 120;
-      page.drawText(text, { x: tx, y: r.rawY - 1, size: 8, font, color: ink });
-    }
-  });
-  return await pdfDoc.save();
-}
-
-async function annotateDrawingsPdf(originalBytes, pageEntries, counts){
-  const { PDFDocument, rgb, StandardFonts } = PDFLib;
-  const pdfDoc = await PDFDocument.load(originalBytes);
-  const pages = pdfDoc.getPages();
-  const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-
-  // One stamp per check across the top of the page, in check order, so the
-  // file in Smartsheet shows every stage at a glance: green done, amber part
-  // way, grey not started. A page none of the checks has touched is left bare.
-  const GREEN = rgb(0.24, 0.56, 0.31), AMBER = rgb(0.85, 0.54, 0.12), GREY = rgb(0.55, 0.53, 0.51);
-  const size = 13, padX = 10, h = 26, gap = 6;
-  pageEntries.forEach(e => {
-    const stamps = CONFIG.DRAWING_CHECKS.map(c => {
-      const n = counts[checkKey(c.id, e.key)] || 0;
-      return { text: c.stamp + ' ' + n + '/' + e.qty, n, color: n >= e.qty ? GREEN : (n > 0 ? AMBER : GREY) };
-    });
-    if(!stamps.some(st => st.n > 0)) return;
-    const page = pages[e.page - 1];
-    if(!page) return;
-    if(e.mark) stamps.push({ text: e.mark, color: rgb(0.15, 0.15, 0.14) });
-    const { width, height } = page.getSize();
-    stamps.forEach(st => { st.w = font.widthOfTextAtSize(st.text, size) + padX * 2; });
-    const total = stamps.reduce((a, st) => a + st.w, 0) + gap * (stamps.length - 1);
-    let x = (width - total) / 2;
-    const y = height - 42;
-    stamps.forEach(st => {
-      page.drawRectangle({ x, y, width: st.w, height: h, color: st.color, opacity: 0.9 });
-      page.drawText(st.text, { x: x + padX, y: y + 8, size, font, color: rgb(1,1,1) });
-      x += st.w + gap;
-    });
-  });
-  return await pdfDoc.save();
-}
-
-/* =========================================================================
    APP STATE
    ========================================================================= */
 const AppState = {
@@ -1660,6 +1722,8 @@ const AppState = {
   sessionSnapshot: {},    // name -> { itemKey: n } at Start Job
   issuesByKey: {},
   fileSource: {},         // name -> { sourceId, skipId }: clean version counted against
+  serverFiles: {},        // name -> latest ss_files row for the open job (items, source_id, skip_id)
+  countsOffline: false,   // the last load of the job's counts from Supabase failed
   appEmail: null          // the Worker's Smartsheet account, fetched once
 };
 
@@ -1725,8 +1789,94 @@ function setCount(name, key, n){
   n = Math.max(0, Math.min(qty, n));
   const counts = fileCounts(name);
   const k = countKey(name, key);
+  if((counts[k] || 0) === n) return;
   if(n === 0) delete counts[k]; else counts[k] = n;
   persistFile(name);
+  queueCount(name, k, n);
+}
+
+// One tap, one ss_counts row. Absolute, so the latest row is the count.
+function queueCount(name, k, n){
+  const job = AppState.currentJob;
+  if(!job) return;
+  const { stage, item } = stageOfKey(isDrawingFile(name) ? 'drawings' : 'cutlist', k);
+  queueRows('ss_counts', [countRow(job, name, stage, item, n)]);
+}
+function countRow(job, name, stage, item, n){
+  return { client_at: new Date().toISOString(), work_order_id: job.workOrderId, row_id: String(job.rowId),
+    file_name: name, stage, item_key: item, count: n, device: deviceId() };
+}
+
+// Loads every count for the open job from Supabase, on top of which go any
+// taps still waiting in the outbox. Supabase is the truth; localStorage only
+// keeps a copy for when the tablet is offline.
+//
+// The first time a tablet opens a job after the move to Supabase, counts it
+// kept locally for a file Supabase has nothing on are sent up, so no progress
+// made before the update is lost.
+async function loadJobCounts(job){
+  let rows;
+  try{
+    rows = await getJobCountRows(job.workOrderId);
+  }catch(e){
+    AppState.countsOffline = true;
+    if(typeof updateSyncPill === 'function') updateSyncPill();
+    return false;
+  }
+  if(AppState.currentJob !== job) return false;
+  AppState.countsOffline = false;
+  const pending = pendingCountRows(job.workOrderId);
+  const byFile = countsFromRows(rows.concat(pending));
+  const onServer = new Set(rows.concat(pending).map(r => r.file_name));
+  const js = Store.getJobState(job.rowId);
+  const migrate = [];
+  AppState.files.forEach(f => {
+    let counts = byFile[f.name] || {};
+    const local = js.files[f.name] && js.files[f.name].counts;
+    if(!js.migratedToSupabase && local && !onServer.has(f.name)){
+      const fromTablet = f.kind === 'drawings' ? migrateDrawingCounts(local) : Object.assign({}, local);
+      Object.keys(fromTablet).forEach(k => {
+        if(!(fromTablet[k] > 0)) return;
+        const { stage, item } = stageOfKey(f.kind, k);
+        migrate.push(countRow(job, f.name, stage, item, fromTablet[k]));
+      });
+      counts = fromTablet;
+    }
+    AppState.counts[f.name] = counts;
+    if(js.files[f.name]) js.files[f.name].counts = counts;
+  });
+  js.migratedToSupabase = true;
+  Store.setJobState(job.rowId, js);
+  if(migrate.length) queueRows('ss_counts', migrate);
+  return true;
+}
+
+// The latest ss_files row per file: the version note (which drawing version
+// counts are kept against) and the item list the board totals against.
+async function loadJobFiles(job){
+  try{
+    const rows = await getJobFileRows(job.workOrderId);
+    if(AppState.currentJob !== job) return;
+    AppState.serverFiles = {};
+    rows.forEach(r => { AppState.serverFiles[r.file_name] = r; });
+  }catch(e){ /* the version note falls back to old markups; items are re-sent */ }
+}
+
+// Sends what this tablet read from a file, if it differs from what Supabase
+// already has (first open, a new drawing version, a changed parse).
+function recordFile(name){
+  const job = AppState.currentJob, parsed = AppState.fileParsed[name];
+  if(!job || !parsed) return;
+  const src = AppState.fileSource[name] || {};
+  const row = { work_order_id: job.workOrderId, row_id: String(job.rowId), file_name: name, kind: parsed.kind,
+    items: fileItemsSummary(parsed),
+    source_id: src.sourceId != null ? String(src.sourceId) : null,
+    skip_id: src.skipId != null ? String(src.skipId) : null };
+  const was = AppState.serverFiles[name];
+  if(was && was.kind === row.kind && was.source_id === row.source_id && was.skip_id === row.skip_id &&
+     JSON.stringify(was.items) === JSON.stringify(row.items)) return;
+  AppState.serverFiles[name] = row;
+  queueRows('ss_files', [Object.assign({ device: deviceId() }, row)]);
 }
 
 function persistFile(name){
@@ -1834,6 +1984,9 @@ function goToFiles(){
   showScreen('screen-files');
   setActiveTab('files');
   renderFileList();
+  // Pick up counts made on other tablets since the job was opened.
+  const job = AppState.currentJob;
+  loadJobCounts(job).then(ok => { if(ok && AppState.currentJob === job) updateFileBadges(); });
 }
 document.getElementById('btnBack').addEventListener('click', () => {
   const active = document.querySelector('.screen.active');
@@ -1999,6 +2152,7 @@ async function openJob(job){
   AppState.fileBytes = {};
   AppState.fileParsed = {};
   AppState.fileSource = {};
+  AppState.serverFiles = {};
   AppState.counts = {};
   AppState.current = null;
   DV.setPdf(null); CV.setPdf(null);
@@ -2039,6 +2193,10 @@ async function openJob(job){
     Object.keys(AppState.sessionSnapshot).forEach(name => {
       if(isDrawingFile(name)) AppState.sessionSnapshot[name] = migrateDrawingCounts(AppState.sessionSnapshot[name]);
     });
+    await Promise.all([loadJobCounts(job), loadJobFiles(job)]);
+    if(AppState.currentJob !== job) return;
+    updateSyncPill();
+    if(AppState.countsOffline) toast('Offline: showing the counts this tablet last saw. Taps are kept and sent when back online.', 'err');
     renderFileList();
     checkForRevisions(job);
     getIssuesForJob(job.workOrderId).then(byKey => {
@@ -2090,7 +2248,10 @@ async function checkForRevisions(job){
     try{
       const versions = await getAttachmentVersions(job.sheetId, f.id);
       if(AppState.currentJob !== job) return;
-      f.revised = pickWorkingVersion(versions, email, null).revisedSinceSave;
+      const saved = AppState.serverFiles[f.name];
+      const note = saved && (saved.source_id || saved.skip_id) ? { sourceId: saved.source_id, skipId: saved.skip_id } : null;
+      // A designer version newer than the one counted on (and not declined).
+      f.revised = !!pickWorkingVersion(versions, email, note).newer;
       any = any || f.revised;
     }catch(e){ /* no badge for this file */ }
   }
@@ -2165,8 +2326,13 @@ async function loadWorkingBytes(f){
     AppState.fileSource[f.name] = safe.note;
     return safe.bytes;
   }
-  let note = null;
-  if(pick.lastApp){
+  // Which version this file is counted on, and any revision declined, as
+  // recorded in Supabase. Jobs counted before that kept the note in the
+  // keywords of the app's last marked-up upload instead.
+  const saved = AppState.serverFiles[f.name];
+  let note = saved && (saved.source_id || saved.skip_id) ? { sourceId: saved.source_id, skipId: saved.skip_id } : null;
+  if(note) pick = pickWorkingVersion(versions, email, note);
+  else if(pick.lastApp){
     try{
       note = await readMarkupNote(await downloadAttachmentBytes(job.sheetId, pick.lastApp.id));
       pick = pickWorkingVersion(versions, email, note);
@@ -2263,6 +2429,7 @@ async function openFile(f){
         }
         AppState.fileParsed[f.name] = parsed;
         persistFile(f.name);
+        recordFile(f.name);
       }
       AppState.searchTerm = '';
       document.getElementById('searchInput').value = '';
@@ -2281,6 +2448,7 @@ async function openFile(f){
           AppState.drawingPages = pages;
           AppState.fileParsed[f.name] = { kind: 'drawings', pages };
           persistFile(f.name);
+          recordFile(f.name);
           if(AppState.current && AppState.current.name === f.name){ updatePageTagRow(); updateCounterPanel(); }
         });
       }
@@ -2551,6 +2719,11 @@ function updateSessionBar(){
     startBtn.style.display = 'block';
     status.style.display = 'none';
   }
+  // End Session only means something while one is running: counts save on
+  // every tap, so there's nothing else to save.
+  ['btnEndSession', 'btnEndSessionFiles', 'btnDrawEnd'].forEach(id => {
+    document.getElementById(id).style.display = AppState.sessionStartTime ? '' : 'none';
+  });
 }
 
 document.getElementById('btnStartJob').addEventListener('click', () => {
@@ -2606,77 +2779,43 @@ function renderSessionList(sessions){
 }
 
 /* =========================================================================
-   SAVE PROGRESS — upload a marked-up copy of every touched file (as a new
-   version of the original attachment), then log the session.
+   END SESSION — counts are already in Supabase (saved on every tap), so this
+   only makes sure the outbox has gone, then logs the session's delta.
+   Nothing is uploaded to Smartsheet: re-versioning the attachments on every
+   save was slowing the sheet down.
    ========================================================================= */
-// Save Progress used to upload a separate "IN PROGRESS: <name>.pdf"; those
-// older uploads are still hidden by IN_PROGRESS_ATTACHMENT_RE. Now the markup
-// is a new version of the original, keyworded with the clean version it was
-// drawn from so the next open can find its way back to it.
-async function tagMarkup(bytes, source){
-  const doc = await PDFLib.PDFDocument.load(bytes);
-  doc.setKeywords(markupKeywords(source));
-  return await doc.save();
-}
-
-async function saveProgress(btn){
-  if(!AppState.currentJob) return;
+async function endSession(btn){
+  if(!AppState.currentJob || !AppState.sessionStartTime) return;
   const label = btn.textContent;
-  btn.disabled = true; btn.textContent = 'Saving\u2026';
-  const uploaded = [], failed = [];
+  btn.disabled = true; btn.textContent = 'Ending…';
   try{
-    for(const f of AppState.files){
-      const parsed = AppState.fileParsed[f.name];
-      const bytes = AppState.fileBytes[f.name];
-      const counts = fileCounts(f.name);
-      if(!parsed || !bytes || !Object.keys(counts).length) continue;
-      try{
-        const annotated = parsed.kind === 'cutlist'
-          ? await annotateCutListPdf(bytes.slice(0), parsed.rows, counts)
-          : await annotateDrawingsPdf(bytes.slice(0), parsed.pages, counts);
-        // Always drawn from the clean drawing (fileBytes), never from an
-        // earlier markup, so each version shows only the current counts.
-        const tagged = await tagMarkup(annotated, AppState.fileSource[f.name]);
-        const live = await resolveLiveAttachment(AppState.currentJob.sheetId, AppState.currentJob.rowId, f.name);
-        if(!live) throw new Error('the original is no longer attached to this row');
-        await uploadAttachmentBytes(AppState.currentJob.sheetId, { attachmentId: live.id, filename: f.name, mode: 'version' }, tagged);
-        uploaded.push(f.name);
-      }catch(e){ failed.push(f.name + ': ' + e.message); }
-    }
-
-    let msg = uploaded.length ? 'Uploaded ' + uploaded.length + ' file' + (uploaded.length === 1 ? '' : 's') + ' to Smartsheet' : 'Nothing to upload yet';
-    if(failed.length) msg += ' (failed: ' + failed.join('; ') + ')';
-
-    if(AppState.sessionStartTime){
-      const m = sessionMetrics();
-      try{
-        await addSessionLogRow({
-          work_order_id: AppState.currentJob.workOrderId,
-          zone: AppState.currentJob.zone,
-          session_start: AppState.sessionStartTime,
-          saved_at: new Date().toISOString(),
-          items_completed_this_session: m.completed,
-          items_completed_count: m.completed.length,
-          pieces_this_session: m.pieces,
-          linear_metres_this_session: Math.round(m.metres * 100) / 100,
-          kg_this_session: Math.round(m.kg * 10) / 10,
-          total_items_done: m.totalItemsDone,
-          total_items: m.totalItems,
-          total_pieces_done: m.totalPiecesDone,
-          total_pieces: m.totalPieces,
-          drawing_checks: m.checks.length ? m.checks.join(', ') : null
-        });
-        Store.clearSessionStart(AppState.currentJob.rowId);
-        AppState.sessionStartTime = null;
-        AppState.sessionSnapshot = {};
-        updateSessionBar();
-        AppState.currentJob.sessionCount = (AppState.currentJob.sessionCount || 0) + 1;
-        msg += ' \u2014 session logged';
-      }catch(e){ msg += ', but session log failed: ' + e.message; }
-    }
-    toast(msg, failed.length ? 'err' : 'ok');
+    await flushOutbox();
+    const m = sessionMetrics();
+    await addSessionLogRow({
+      work_order_id: AppState.currentJob.workOrderId,
+      zone: AppState.currentJob.zone,
+      session_start: AppState.sessionStartTime,
+      saved_at: new Date().toISOString(),
+      items_completed_this_session: m.completed,
+      items_completed_count: m.completed.length,
+      pieces_this_session: m.pieces,
+      linear_metres_this_session: Math.round(m.metres * 100) / 100,
+      kg_this_session: Math.round(m.kg * 10) / 10,
+      total_items_done: m.totalItemsDone,
+      total_items: m.totalItems,
+      total_pieces_done: m.totalPiecesDone,
+      total_pieces: m.totalPieces,
+      drawing_checks: m.checks.length ? m.checks.join(', ') : null
+    });
+    Store.clearSessionStart(AppState.currentJob.rowId);
+    AppState.sessionStartTime = null;
+    AppState.sessionSnapshot = {};
+    AppState.currentJob.sessionCount = (AppState.currentJob.sessionCount || 0) + 1;
+    updateSessionBar();
+    const left = Outbox.get().length;
+    toast('Session ended and logged' + (left ? ' — ' + left + ' count' + (left === 1 ? '' : 's') + ' still waiting to sync' : ''), left ? 'err' : 'ok');
   }catch(e){
-    toast('Save failed: ' + e.message, 'err');
+    toast('Couldn’t log the session: ' + e.message + '. Counts are saved; try End Session again.', 'err');
   }finally{
     btn.disabled = false; btn.textContent = label;
   }
@@ -2717,9 +2856,8 @@ function sessionMetrics(){
   };
 }
 
-document.getElementById('btnSaveProgress').addEventListener('click', (e) => saveProgress(e.currentTarget));
-document.getElementById('btnSaveProgressFiles').addEventListener('click', (e) => saveProgress(e.currentTarget));
-document.getElementById('btnDrawSave').addEventListener('click', (e) => saveProgress(e.currentTarget));
+['btnEndSession', 'btnEndSessionFiles', 'btnDrawEnd'].forEach(id =>
+  document.getElementById(id).addEventListener('click', (e) => endSession(e.currentTarget)));
 
 
 /* =========================================================================
@@ -3061,6 +3199,14 @@ function escapeHtml(s){
 /* =========================================================================
    BOOT
    ========================================================================= */
+document.getElementById('syncPill').addEventListener('click', () => {
+  const job = AppState.currentJob;
+  flushOutbox().then(() => job && loadJobCounts(job)).then(() => { updateSyncPill(); if(job) updateFileBadges(); });
+});
+// Taps made offline go as soon as the network is back, and anyway every 30s.
+window.addEventListener('online', () => flushOutbox());
+setInterval(() => { if(Outbox.get().length) flushOutbox(); }, 30000);
+
 function boot(){
   if(!Store.isConfigured()){
     showScreen('screen-setup');
@@ -3072,6 +3218,8 @@ function boot(){
   setFileTab(null);
   showScreen('screen-jobs');
   loadJobs();
+  updateSyncPill();
+  flushOutbox();
 }
 boot();
 </script>

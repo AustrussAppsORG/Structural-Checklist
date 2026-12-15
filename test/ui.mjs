@@ -58,7 +58,7 @@ w.addEventListener('error', e => runtimeErrors.push(e.message));
 // list in step with the app: a name that disappears here is a rename to notice.
 const code = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x => x[1]).join('\n');
 const expose = '\n;Object.assign(window,{Store,AppState,CV,DV,renderJobList,renderCutList,' +
-               'fileCounts,fileProgress,jobProgress,showScreen,setTabbarVisible,jobMatches,classifyAttachments});';
+               'fileCounts,fileProgress,jobProgress,showScreen,setTabbarVisible,jobMatches,classifyAttachments,Outbox});';
 try{
   w.eval(code + expose);
 }catch(e){
@@ -290,8 +290,8 @@ check('a revision switched to becomes the base',
   pick([V(1,'01',DES), V(2,'02',APP_EMAIL), V(3,'03',DES), V(4,'04',APP_EMAIL)], { sourceId: '3' }), { base: 3, newer: null, revised: false });
 check('markup note unreadable: newest clean version before the last save',
   pick([V(1,'01',DES), V(2,'02',APP_EMAIL)], null), { base: 1, newer: null, revised: false });
-check('markup keywords round-trip',
-  w.eval("JSON.stringify(parseMarkupKeywords(markupKeywords({sourceId:'1',skipId:'3'}).join(' ')))"), '{"sourceId":"1","skipId":"3"}');
+check('old markup keywords are still read',
+  w.eval("JSON.stringify(parseMarkupKeywords('austruss-ssc-markup ssc-source:1 ssc-skip:3'))"), '{"sourceId":"1","skipId":"3"}');
 check('an ordinary PDF has no markup note', w.eval("parseMarkupKeywords('')"), null);
 
 /* ------------------------------------------ versions: open and save wiring */
@@ -330,21 +330,107 @@ check('without version history, a markup still leads back to its clean source',
 w.fetch = async (url, opts) => route(url, opts);
 w.eval("AppState.fileSource['CUT LENGTHS.pdf'] = { sourceId: 70, skipId: null }");
 
+// Today the note lives in Supabase (ss_files), so no markup is downloaded.
 calls.length = 0;
+w.eval("AppState.fileSource = {}; AppState.serverFiles = { 'CUT LENGTHS.pdf': { source_id: '70', skip_id: null } }");
+await w.eval("loadWorkingBytes({ id: 77, name: 'CUT LENGTHS.pdf', kind: 'cutlist' })");
+check('the version note from Supabase is used; no markup is read',
+  calls.filter(c => c.url.includes('/download')).map(c => new URL(c.url).searchParams.get('attachmentId')), ['70']);
+w.eval("AppState.serverFiles = {}");
+
+/* ---------------------------------------------------- counts in Supabase */
+console.log('\ncounts in Supabase');
+const sbPosts = [];
+const sbRows = { ss_counts_latest: [], ss_files_latest: [] };
+w.fetch = async (url, opts) => {
+  url = String(url);
+  const m = url.match(/\/rest\/v1\/([a-z_]+)/);
+  if(m && opts && opts.method === 'POST'){
+    sbPosts.push({ table: m[1], rows: JSON.parse(opts.body) });
+    return { ok: true, text: async () => '' };
+  }
+  if(m && sbRows[m[1]]) return { ok: true, json: async () => sbRows[m[1]], text: async () => '' };
+  return route(url, opts);
+};
+w.eval("localStorage.removeItem('ssc_outbox')");
+const posted = table => sbPosts.filter(p => p.table === table).flatMap(p => p.rows);
+w.eval("setCount('CUT LENGTHS.pdf', 'C1000', 3)");
+await w.eval("flushOutbox()");
+check('a tap on a cut list sends its absolute count, stage cut',
+  posted('ss_counts').map(r => [r.file_name, r.stage, r.item_key, r.count, r.work_order_id]),
+  [['CUT LENGTHS.pdf', 'cut', 'C1000', 3, 'W-14132']]);
+sbPosts.length = 0;
+w.eval("AppState.check = 'beams'; setCount('STRUCTURAL PRODUCTION.pdf', 'C1005', 1); AppState.check = 'plates'");
+await w.eval("flushOutbox()");
+check('a drawing tap is sent under its check',
+  posted('ss_counts').map(r => [r.stage, r.item_key, r.count]), [['beams', 'C1005', 1]]);
+check('outbox empty once sent', w.eval("Outbox.get().length"), 0);
+
+// Offline: the tap waits in the outbox, then goes once the network is back.
+sbPosts.length = 0;
+const online = w.fetch;
+w.fetch = async (url, opts) => { if(opts && opts.method === 'POST' && String(url).includes('/rest/v1/')) throw new TypeError('Failed to fetch'); return online(url, opts); };
+w.eval("setCount('CUT LENGTHS.pdf', 'C1000', 4)");
+await w.eval("flushOutbox()");
+check('offline: the tap waits in the outbox', w.eval("Outbox.get().map(x => x.row.count)"), [4]);
+check('the sync pill says so', d.getElementById('syncPillText').textContent, '1 to sync');
+w.fetch = online;
+await w.eval("flushOutbox()");
+check('back online: it is sent and the outbox empties', [posted('ss_counts').map(r => r.count), w.eval("Outbox.get().length")], [[4], 0]);
+check('the sync pill says Saved', d.getElementById('syncPillText').textContent, 'Saved');
+
+// Loading a job: Supabase is the truth, pending taps go on top, and counts a
+// tablet kept locally before the move are sent up once.
+sbPosts.length = 0;
+sbRows.ss_counts_latest = [
+  { file_name: 'CUT LENGTHS.pdf', stage: 'cut', item_key: 'C1000', count: 5 },
+  { file_name: 'STRUCTURAL PRODUCTION.pdf', stage: 'fab', item_key: 'C1006', count: 2 },
+  { file_name: 'STRUCTURAL PRODUCTION.pdf', stage: 'plates', item_key: 'C1006', count: 0 }];
 w.eval(`
-  annotateCutListPdf = async () => new Uint8Array([1]);
-  annotateDrawingsPdf = async () => new Uint8Array([1]);
-  PDFLib.PDFDocument = { load: async () => ({ setKeywords(k){ window.__keywords = k; }, save: async () => new Uint8Array([2]) }) };
-  AppState.fileBytes = { 'CUT LENGTHS.pdf': new ArrayBuffer(8) };
+  Store.setJobState(AppState.currentJob.rowId, { files: {
+    'CUT LENGTHS.pdf': { kind: 'cutlist', counts: { C1000: 1 } },
+    'OLD DRAWINGS.pdf': { kind: 'drawings', counts: { B7: 1 } } } });
+  AppState.files.push({ id: 12, name: 'OLD DRAWINGS.pdf', kind: 'drawings' });
+  Outbox.set([{ table: 'ss_counts', row: { work_order_id: 'W-14132', file_name: 'CUT LENGTHS.pdf', stage: 'cut', item_key: 'B1002', count: 1 } }]);
 `);
-await w.eval("saveProgress(document.createElement('button'))");
-const uploads = calls.filter(c => c.url.includes('/upload'));
-const up = uploads[0] ? new URL(uploads[0].url).searchParams : new URLSearchParams();
-check('one upload, for the file that has counts and bytes', uploads.length, 1);
-check('uploaded as a new version of the original, same name',
-  [up.get('mode'), up.get('attachmentId'), up.get('filename')], ['version', '77', 'CUT LENGTHS.pdf']);
-check('no IN PROGRESS copy is created', calls.some(c => decodeURIComponent(c.url).includes('IN PROGRESS')), false);
-check('markup is keyworded with its clean source', w.eval('JSON.stringify(window.__keywords)'), '["austruss-ssc-markup","ssc-source:70"]');
+w.fetch = async (url, opts) => { if(opts && opts.method === 'POST' && String(url).includes('/rest/v1/')) throw new TypeError('Failed to fetch'); return online(url, opts); };
+await w.eval("loadJobCounts(AppState.currentJob)");
+check('counts come from Supabase, with unsent taps on top',
+  w.eval("JSON.stringify(AppState.counts['CUT LENGTHS.pdf'])"), '{"C1000":5,"B1002":1}');
+check('drawing counts come back under their check; a zero is no count',
+  w.eval("JSON.stringify(AppState.counts['STRUCTURAL PRODUCTION.pdf'])"), '{"fab:C1006":2}');
+check('a file Supabase has nothing on keeps the tablet\'s old counts (as Fabricated)',
+  w.eval("JSON.stringify(AppState.counts['OLD DRAWINGS.pdf'])"), '{"fab:B7":1}');
+check('and they are queued to go up',
+  w.eval("Outbox.get().filter(x => x.row.file_name === 'OLD DRAWINGS.pdf').map(x => [x.row.stage, x.row.item_key, x.row.count])"), [['fab', 'B7', 1]]);
+check('a file Supabase has counts for is not overwritten by local ones',
+  w.eval("Outbox.get().some(x => x.row.file_name === 'CUT LENGTHS.pdf' && x.row.item_key === 'C1000')"), false);
+w.fetch = online;
+await w.eval("flushOutbox()");
+w.eval("AppState.files = AppState.files.filter(f => f.name !== 'OLD DRAWINGS.pdf')");
+
+// A parsed file is recorded once for the board, and again only if it changes.
+sbPosts.length = 0;
+w.eval("AppState.serverFiles = {}; AppState.fileSource['STRUCTURAL PRODUCTION.pdf'] = { sourceId: 55, skipId: null }; recordFile('STRUCTURAL PRODUCTION.pdf'); recordFile('STRUCTURAL PRODUCTION.pdf')");
+await w.eval("flushOutbox()");
+const fileRows = posted('ss_files');
+check('a parsed file is recorded once, with its items and version',
+  [fileRows.length, fileRows[0] && fileRows[0].kind, fileRows[0] && fileRows[0].source_id, fileRows[0] && fileRows[0].items.map(i => [i.key, i.qty])],
+  [1, 'drawings', '55', [['C1006', 2], ['C1005', 2]]]);
+
+/* ----------------------------------------------------------- end session */
+console.log('\nend session');
+calls.length = 0; sbPosts.length = 0;
+check('End Session hidden with no session running', d.getElementById('btnEndSessionFiles').style.display, 'none');
+click(d.getElementById('btnStartJob'));
+check('End Session shown once a job is started', d.getElementById('btnEndSessionFiles').style.display, '');
+w.eval("setCount('CUT LENGTHS.pdf', 'B1002', 1)");
+await w.eval("endSession(document.getElementById('btnEndSessionFiles'))");
+check('ending a session logs it once', posted('ss_session_log').length, 1);
+check('nothing is uploaded to Smartsheet', calls.filter(c => c.url.includes('/upload')).length, 0);
+check('the session is cleared', [w.eval("AppState.sessionStartTime"), d.getElementById('btnEndSessionFiles').style.display], [null, 'none']);
+check('the outbox is flushed first', w.eval("Outbox.get().length"), 0);
+w.fetch = async (url, opts) => route(url, opts);
 
 console.log('\nsession log: before the drawing_checks column exists');
 const posts = [];

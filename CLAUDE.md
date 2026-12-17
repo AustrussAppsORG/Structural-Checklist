@@ -163,7 +163,7 @@ Every cut list mark and every drawing page has a quantity and a count, capped
 at that quantity. Done means count equals quantity; anything between shows
 amber. Cut list marks with quantity 1 are a single tap; above 1 they get a
 compact plus/minus so a part-cut mark reads 2/4. Drawing pages use the larger
-counter in the panel over the sheet.
+counter in the bottom bar under the sheet.
 
 Counts are stored per work order and **per attachment name**, so a new
 version of a file keeps its progress.
@@ -191,8 +191,8 @@ lists have only the one count.
 
 - The operator picks the check with the big toggle on the job (files) screen.
   It's remembered per job per tablet (`ssc_check_<rowId>`), each button shows
-  that check's progress across the job's opened drawings, and the counter panel
-  over the sheet names the active check.
+  that check's progress across the job's opened drawings, and the counter in
+  the bottom bar names the active check.
 - Drawing counts sit in the same flat per-file map, keyed `check:itemKey`
   (`checkKey`). Always go through `getCount` / `setCount` / `countKey`, never
   `fileCounts(name)[key]`, or a drawing count lands under no check.
@@ -255,6 +255,28 @@ them).
   has opened it**, so the board says so instead of guessing.
 - Refreshes every 2 minutes. Stage ids must match the app's
   (`CONFIG.DRAWING_CHECKS` plus `cut`).
+
+## PDF viewer
+
+One implementation (`createViewer`), two instances: `DV` (drawings) and `CV`
+(the cut list's sheet), so pinch, pan, swipe and double-tap can't drift apart.
+
+- **Sharp, not oversampled.** The base canvas is drawn at one canvas pixel
+  per screen pixel (`devicePixelRatio`, at least 1.5), capped by area
+  (`MAX_RENDER_PIXELS`, 12 million), not the old 2400px side, which was below
+  the tablets' own resolution and made every sheet soft.
+- **Hi-res pass.** Pinching only CSS-scales the base canvas. When the fingers
+  lift, `scheduleHires` redraws exactly what's on screen at full resolution
+  into an overlay canvas the size of the viewport (`canvas.hires`), opaque
+  white over the page so the stretched base can't halo through. Any move,
+  page change or re-fit hides it (`clearHires`) and cancels an unfinished
+  render. Memory stays at one screenful however far in you zoom.
+- **Nothing round the drawing** (the bay asked, Dec 2026). The sheet fits edge
+  to edge on white, no frame or shadow. On the drawing screen the logo strip
+  and bottom tabs are hidden (`body.focus-drawing`; the back arrow goes to the
+  file list), and the counter, check, state, tags and issue flag sit in one
+  bar with the page buttons instead of floating over the sheet.
+- Turning the tablet re-fits the open sheet (debounced `resize`).
 
 ## Known gaps
 

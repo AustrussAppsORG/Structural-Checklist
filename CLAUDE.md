@@ -10,7 +10,7 @@ place and served as-is.
 |---|---|---|
 | `frame-checklist.html` | LGS | FRAMECAD detailer report + production drawings |
 | `structural-checklist.html` | Structural steel | Cut length sheets + production drawings |
-| `operations-board.html` | Structural office | Read-only board of every scheduled structural job |
+| `operations-board.html` | Structural office | Board of every scheduled structural job's progress |
 
 The structural app is the newer one and is the usual subject of work here. It
 was built as a sibling of the LGS app and deliberately shares its design
@@ -238,10 +238,11 @@ file always goes back to a clean drawing version:
 ## Operations Board
 
 `operations-board.html`, served next to the app
-(`.../Structural-Checklist/operations-board.html`), for the office. Read-only:
-it writes nothing anywhere. Uses the same Worker URL and App Key (from
-localStorage, `ssc_` or `fc_`, or a connect form on a PC that hasn't got
-them).
+(`.../Structural-Checklist/operations-board.html`), for the office. It never
+writes counts and never touches Smartsheet; the only thing it writes is
+`ss_files` rows for files it reads itself (below). Uses the same Worker URL
+and App Key (from localStorage, `ssc_` or `fc_`, or a connect form on a PC
+that hasn't got them).
 
 - Jobs: the same schedule report, completed rows left off.
 - Per job, four bars: Cut list, Plates / Plasma, Posts & Beams, Fabricated,
@@ -250,9 +251,19 @@ them).
   issues from `ss_issues`, and time of the last count. Status chips: Not
   started, In progress, Fabricated (every drawing piece fabricated).
 - Click a job for a table per file: every mark (cut list) or page (drawings)
-  with a cell per stage, and the row's files nobody has opened on a tablet yet
-  (fetched from Smartsheet on demand). **A file only has totals once a tablet
-  has opened it**, so the board says so instead of guessing.
+  with a cell per stage, and any of the row's files not read yet.
+- **It reads every file nobody has read yet** (`scanUnread`), so each job has
+  totals from the start, not only once a tablet opens it. One file at a time,
+  each once: the result goes to `ss_files` (`device: 'board'`) exactly as a
+  tablet would record it, from the same clean version (old app markups
+  skipped, as `loadWorkingBytes` does; no keep-or-switch question, which only
+  an operator can answer). A tablet opening the file later finds the same
+  row and records nothing new.
+- **The parser is not copied into the board.** It fetches
+  `structural-checklist.html` from the same site and runs the part above the
+  `APP STATE` banner (`loadAppLib`), the same way `test/parsers.mjs` does.
+  So everything that part needs must stay above the banner and DOM-free, and
+  if the banner is renamed, update `APP_STATE_MARKER` in the board too.
 - Refreshes every 2 minutes. Stage ids must match the app's
   (`CONFIG.DRAWING_CHECKS` plus `cut`).
 
@@ -265,7 +276,8 @@ them).
 - If whoever owns the Worker's Smartsheet token also uploads drawings from that
   same login, the app will take those uploads for old app saves and skip them
   as working versions. Designers must upload from their own accounts.
-- The board's totals only cover files a tablet has opened (see above).
+- A file the board can't read (download or parse fails) is left out of the
+  totals and tried again on the next refresh; the header says how many.
 
 ## Testing
 

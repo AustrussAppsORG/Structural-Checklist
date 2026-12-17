@@ -414,6 +414,17 @@ sbPosts.length = 0;
 w.eval("AppState.serverFiles = {}; AppState.fileSource['STRUCTURAL PRODUCTION.pdf'] = { sourceId: 55, skipId: null }; recordFile('STRUCTURAL PRODUCTION.pdf'); recordFile('STRUCTURAL PRODUCTION.pdf')");
 await w.eval("flushOutbox()");
 const fileRows = posted('ss_files');
+// What Supabase hands back has its keys in another order (jsonb): opening the
+// file again must not record it again.
+sbPosts.length = 0;
+w.eval(`(function(){
+  const r = AppState.serverFiles['STRUCTURAL PRODUCTION.pdf'];
+  const shuffle = o => Object.keys(o).reverse().reduce((m, k) => (m[k] = o[k], m), {});
+  AppState.serverFiles['STRUCTURAL PRODUCTION.pdf'] = Object.assign({}, r, { items: r.items.map(shuffle) });
+  recordFile('STRUCTURAL PRODUCTION.pdf');
+})()`);
+await w.eval("flushOutbox()");
+check('the same file with its keys reordered is not recorded again', posted('ss_files').length, 0);
 check('a parsed file is recorded once, with its items and version',
   [fileRows.length, fileRows[0] && fileRows[0].kind, fileRows[0] && fileRows[0].source_id, fileRows[0] && fileRows[0].items.map(i => [i.key, i.qty])],
   [1, 'drawings', '55', [['C1006', 2], ['C1005', 2]]]);

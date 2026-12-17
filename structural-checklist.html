@@ -315,42 +315,37 @@
 
   /* ---------- Drawings tab ---------- */
   #screen-drawings.active{display:flex;flex-direction:column;}
+  /* White all round and no shadow: the sheet sits edge to edge with nothing
+     framing it. */
   #drawingsViewport{
     flex:1;min-height:0;overflow:hidden;position:relative;
-    background:#111;
+    background:#fff;
     display:flex;align-items:center;justify-content:center;
     touch-action:none;
   }
   #drawingsViewport canvas{
-    background:#fff;box-shadow:0 4px 20px rgba(0,0,0,.5);
+    background:#fff;
     transform-origin:0 0;
     will-change:transform;
   }
+  /* The hi-res pass, laid over the viewport once a pinch stops. */
+  canvas.hires{position:absolute;left:0;top:0;pointer-events:none;display:none;transform:none !important;}
   #drawingsToolbar{
-    display:flex;flex-shrink:0;
+    display:flex;align-items:center;flex-shrink:0;flex-wrap:wrap;
+    padding:6px 8px;gap:0;
     background:var(--charcoal);
     border-top:1px solid #000;
   }
-  #drawingsToolbar button{
-    flex:1;min-height:64px;
+  #drawingsToolbar > button{
+    min-height:64px;
     background:none;border:none;color:#fff;
-    font-size:16px;font-weight:700;
+    font-size:16px;font-weight:700;border-radius:12px;
     display:flex;align-items:center;justify-content:center;gap:6px;
   }
-  #drawingsToolbar button:active{background:rgba(255,255,255,.14);}
-  #drawingsToolbar button:disabled{opacity:.3;}
-  #btnPageJump{
-    flex:1.5;font-variant-numeric:tabular-nums;
-    border-left:1px solid rgba(255,255,255,.15);
-    border-right:1px solid rgba(255,255,255,.15);
-  }
-  #zoomHint{
-    position:absolute;top:12px;left:50%;transform:translateX(-50%);
-    background:rgba(0,0,0,.6);color:#fff;padding:6px 14px;border-radius:20px;
-    font-size:12.5px;font-weight:600;
-    opacity:0;transition:opacity .3s;pointer-events:none;
-  }
-  #zoomHint.show{opacity:1;}
+  #drawingsToolbar > button:active{background:rgba(255,255,255,.14);}
+  #drawingsToolbar > button:disabled{opacity:.3;}
+  #btnPagePrev,#btnPageNext{width:64px;font-size:30px !important;}
+  #btnPageJump{min-width:120px;padding:0 10px;font-variant-numeric:tabular-nums;}
   #pageTagRow{
     position:absolute;top:12px;left:12px;
     display:flex;gap:6px;flex-wrap:wrap;max-width:60%;
@@ -535,53 +530,63 @@
   .frame-row.partial .counter .cnt{color:var(--amber);}
   .frame-row .specs .fin{color:#2F4F73;font-weight:700;}
 
-  /* Drawings: counter panel overlay */
+  /* Drawings: the counter lives in the bottom bar with the page buttons, so
+     nothing sits on top of the drawing (the bay asked, Dec 2026: the old
+     floating panel, tag chips and hint were too much over the sheet). */
   #counterPanel{
-    position:absolute;top:12px;right:12px;
-    background:rgba(38,37,36,.92);color:#fff;
-    border-radius:16px;padding:10px 12px;
-    display:flex;flex-direction:column;gap:8px;
-    box-shadow:0 6px 24px rgba(0,0,0,.45);
-    min-width:230px;max-width:60%;
+    flex:1;min-width:0;
+    display:flex;align-items:center;gap:12px;
+    padding:0 12px;
+    border-left:1px solid rgba(255,255,255,.15);
+    color:#fff;
     touch-action:manipulation;
   }
+  #counterPanel .cp-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;}
+  #counterPanel .cp-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
   #counterPanel .cp-mark{
-    font-size:18px;font-weight:800;line-height:1.2;
-    display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+    font-size:20px;font-weight:800;line-height:1.15;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   }
-  #counterPanel .cp-mark .sub{font-size:12px;color:#C9C5C0;font-weight:600;width:100%;}
-  #counterPanel .cp-row{display:flex;align-items:center;gap:8px;}
+  #counterPanel .cp-mark .sub{font-size:12.5px;color:#C9C5C0;font-weight:600;margin-left:10px;}
   /* Says which check the counter is for, so nobody ticks Fabricated while
      thinking they're on Plates. Changed from the job screen. */
   #counterPanel .cp-check{
-    align-self:flex-start;
-    font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;
-    padding:4px 10px;border-radius:7px;background:var(--orange);color:#fff;
+    font-size:11.5px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;
+    padding:3px 9px;border-radius:6px;background:var(--orange);color:#fff;
   }
-  #counterPanel .counter button{width:64px;height:64px;font-size:34px;}
-  #counterPanel .counter .cnt{color:#fff;font-size:22px;min-width:80px;}
-  #counterPanel .counter .cnt small{color:#C9C5C0;}
-  #counterPanel.done .counter .cnt{color:#8FD49B;}
-  #counterPanel.partial .counter .cnt{color:#F5C16C;}
   #counterPanel .cp-state{
-    font-size:12.5px;font-weight:800;letter-spacing:.03em;
-    padding:6px 10px;border-radius:8px;text-align:center;
-    background:rgba(255,255,255,.1);
+    font-size:11.5px;font-weight:800;letter-spacing:.03em;
+    padding:3px 9px;border-radius:6px;background:rgba(255,255,255,.12);
   }
   #counterPanel.done .cp-state{background:var(--good);}
   #counterPanel.partial .cp-state{background:var(--amber);}
+  #counterPanel .counter{flex-shrink:0;}
+  #counterPanel .counter button{width:64px;height:64px;font-size:34px;}
+  #counterPanel .counter .cnt{color:#fff;font-size:22px;min-width:76px;}
+  #counterPanel .counter .cnt small{color:#C9C5C0;}
+  #counterPanel.done .counter .cnt{color:#8FD49B;}
+  #counterPanel.partial .counter .cnt{color:#F5C16C;}
   #counterPanel .cp-issue{
-    min-height:44px;border-radius:10px;border:1px solid rgba(255,255,255,.3);
-    background:transparent;color:#fff;font-size:13px;font-weight:700;
+    flex-shrink:0;min-width:56px;height:56px;padding:0 12px;border-radius:12px;
+    border:1px solid rgba(255,255,255,.3);background:transparent;color:#fff;
+    font-size:18px;font-weight:800;
     display:flex;align-items:center;justify-content:center;gap:6px;
   }
   #counterPanel .cp-issue.has-issue{background:#8E3A32;border-color:#C2483C;}
   #counterPanel .cp-issue:active{background:rgba(255,255,255,.15);}
+  #pageTagRow{display:contents;}
+  #pageTagRow .tag-chip{padding:3px 9px;font-size:11.5px;border-radius:6px;box-shadow:none;}
 
   #drawingsToolbar #btnDrawEnd{
-    flex:1;background:var(--orange);
+    flex:0 0 auto;min-height:56px;margin-left:8px;padding:0 18px;border-radius:12px;
+    background:var(--orange);font-size:15px;
   }
   #drawingsToolbar #btnDrawEnd:active{background:var(--orange-dark);}
+
+  /* Drawing screen is the sheet and the bar, nothing else: the logo strip and
+     the bottom tabs are hidden while it's open (the back arrow returns to the
+     file list). */
+  body.focus-drawing #brandbar, body.focus-drawing #tabbar{display:none !important;}
 
   /* Page grid done states */
   .page-grid button.pdone{border-color:var(--good);background:var(--good-bg);}
@@ -632,7 +637,7 @@
     touch-action:none;
   }
   #cutViewport canvas{
-    background:#fff;box-shadow:0 4px 20px rgba(0,0,0,.5);
+    background:#fff;
     transform-origin:0 0;will-change:transform;
   }
   #cutZoomHint{
@@ -762,6 +767,7 @@
       <div id="cutViewerPane">
         <div id="cutViewport">
           <canvas id="cutCanvas"></canvas>
+          <canvas id="cutHires" class="hires"></canvas>
           <div id="cutZoomHint">Pinch to zoom &bull; double-tap to reset</div>
         </div>
         <div id="cutViewerBar">
@@ -788,26 +794,24 @@
     <div class="screen" id="screen-drawings">
       <div id="drawingsViewport">
         <canvas id="drawingCanvas"></canvas>
-        <div id="pageTagRow"></div>
-        <div id="counterPanel">
-          <div class="cp-check" id="cpCheck"></div>
-          <div class="cp-mark"><span id="cpMark">Page</span><span class="sub" id="cpSub"></span></div>
-          <div class="cp-row">
-            <div class="counter">
-              <button class="minus" id="cpMinus">&minus;</button>
-              <div class="cnt"><span id="cpCount">0</span> / <span id="cpQty">1</span><small>done</small></div>
-              <button class="plus" id="cpPlus">+</button>
-            </div>
-          </div>
-          <div class="cp-state" id="cpState">Not started</div>
-          <button class="cp-issue" id="cpIssue">&#9873; Note an issue</button>
-        </div>
-        <div id="zoomHint">Pinch to zoom &bull; double-tap to reset</div>
+        <canvas id="drawingHires" class="hires"></canvas>
       </div>
       <div id="drawingsToolbar">
-        <button id="btnPagePrev">&#8249; Prev</button>
+        <button id="btnPagePrev" aria-label="Previous page">&#8249;</button>
         <button id="btnPageJump"></button>
-        <button id="btnPageNext">Next &#8250;</button>
+        <button id="btnPageNext" aria-label="Next page">&#8250;</button>
+        <div id="counterPanel">
+          <div class="cp-info">
+            <div class="cp-top"><span class="cp-check" id="cpCheck"></span><span class="cp-state" id="cpState">Not started</span><span id="pageTagRow"></span></div>
+            <div class="cp-mark"><span id="cpMark">Page</span><span class="sub" id="cpSub"></span></div>
+          </div>
+          <div class="counter">
+            <button class="minus" id="cpMinus">&minus;</button>
+            <div class="cnt"><span id="cpCount">0</span> / <span id="cpQty">1</span><small>done</small></div>
+            <button class="plus" id="cpPlus">+</button>
+          </div>
+          <button class="cp-issue" id="cpIssue" title="Note an issue">&#9873;</button>
+        </div>
         <button id="btnDrawEnd" style="display:none;">End Session</button>
       </div>
     </div>
@@ -1939,6 +1943,7 @@ function jobProgress(check, drawingsOnly){
 function showScreen(id){
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById(id).classList.add('active');
+  document.body.classList.toggle('focus-drawing', id === 'screen-drawings');
 }
 function setTabbarVisible(v){ document.getElementById('tabbar').style.display = v ? 'flex' : 'none'; }
 function setActiveTab(tab){
@@ -2874,6 +2879,7 @@ function createViewer(opts){
   };
   const vpEl = () => document.getElementById(opts.vpId);
   const canvasEl = () => document.getElementById(opts.canvasId);
+  const hiresEl = () => opts.hiresId ? document.getElementById(opts.hiresId) : null;
 
   V.applyZoom = function(){
     const c = canvasEl();
@@ -2896,17 +2902,22 @@ function createViewer(opts){
         const page = await V.pdf.getPage(V.page);
         const viewport0 = page.getViewport({scale:1});
         const container = vpEl();
+        // Edge to edge: the sheet fills the space, no margin round it.
         const fitScale = Math.min(
-          (container.clientWidth - 20) / viewport0.width,
-          (container.clientHeight - 20) / viewport0.height
+          container.clientWidth / viewport0.width,
+          container.clientHeight / viewport0.height
         );
-        // Render above the on-screen size so pinching in stays sharp instead
-        // of stretching a blurry bitmap, capped so a big sheet doesn't make a
-        // canvas the tablet struggles to hold.
-        const OVERSAMPLE = 2.5, MAX_RENDER_DIM = 2400;
-        let renderScale = fitScale * OVERSAMPLE;
-        const projected = Math.max(viewport0.width, viewport0.height) * renderScale;
-        if(projected > MAX_RENDER_DIM) renderScale *= MAX_RENDER_DIM / projected;
+        // One canvas pixel per screen pixel. The tablets are about 2.25x
+        // (devicePixelRatio), so a sheet drawn at CSS size, or capped at 2400px
+        // as it used to be, is softer than the screen even before zooming.
+        // Zoomed in, the hi-res pass below redraws what's on screen, so the
+        // base no longer has to oversample. Capped by area so a huge sheet
+        // can't make a canvas the tablet struggles to hold.
+        const dpr = Math.max(1.5, window.devicePixelRatio || 1);
+        const MAX_RENDER_PIXELS = 12e6;
+        let renderScale = fitScale * dpr;
+        const area = viewport0.width * viewport0.height * renderScale * renderScale;
+        if(area > MAX_RENDER_PIXELS) renderScale *= Math.sqrt(MAX_RENDER_PIXELS / area);
 
         const viewport = page.getViewport({scale: renderScale});
         const canvas = canvasEl();
@@ -2917,10 +2928,61 @@ function createViewer(opts){
         await page.render({canvasContext: canvas.getContext('2d'), viewport}).promise;
 
         V.zoom = { scale:1, panX:0, panY:0 };
+        V.clearHires();
         V.applyZoom();
         if(opts.onRendered) opts.onRendered(V);
       } while(V.queued !== null && V.queued !== V.page);
     } finally { V.rendering = false; }
+  };
+
+  // ---- hi-res pass ----
+  // Pinching zooms the base canvas with a CSS transform, which on its own just
+  // stretches its pixels. Once the fingers lift, what's on screen is drawn
+  // again at full screen resolution into an overlay canvas the size of the
+  // viewport, so lines and text are sharp at any zoom without ever holding a
+  // giant canvas. Any move hides it until the next stop.
+  V._hiresToken = 0;
+  V.clearHires = function(){
+    V._hiresToken++;
+    clearTimeout(V._hiresTimer);
+    if(V._hiresTask){ try{ V._hiresTask.cancel(); }catch(e){} V._hiresTask = null; }
+    const hi = hiresEl();
+    if(hi) hi.style.display = 'none';
+  };
+  V.scheduleHires = function(){
+    V.clearHires();
+    if(!hiresEl() || !V.pdf || V.zoom.scale <= 1.02) return;
+    const token = V._hiresToken;
+    V._hiresTimer = setTimeout(() => V.renderHires(token), 160);
+  };
+  V.renderHires = async function(token){
+    const hi = hiresEl(), container = vpEl(), canvas = canvasEl();
+    if(!hi || !container || !canvas) return;
+    const pageNo = V.page;
+    const page = await V.pdf.getPage(pageNo);
+    if(token !== V._hiresToken || pageNo !== V.page) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cr = container.getBoundingClientRect(), r = canvas.getBoundingClientRect();
+    const w = container.clientWidth, h = container.clientHeight;
+    const v0 = page.getViewport({scale:1});
+    const viewport = page.getViewport({scale: (r.width / v0.width) * dpr});
+    const ox = (r.left - cr.left) * dpr, oy = (r.top - cr.top) * dpr;
+    // Drawn off screen first, so a half-finished render never shows.
+    const off = document.createElement('canvas');
+    off.width = Math.round(w * dpr); off.height = Math.round(h * dpr);
+    const ctx = off.getContext('2d');
+    // Opaque white where the page is, so the stretched base underneath
+    // can't show through as a soft halo round the sharp lines.
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(ox, oy, viewport.width, viewport.height);
+    V._hiresTask = page.render({ canvasContext: ctx, viewport, transform: [1, 0, 0, 1, ox, oy] });
+    try{ await V._hiresTask.promise; }catch(e){ return; }   // cancelled by a new move
+    V._hiresTask = null;
+    if(token !== V._hiresToken || pageNo !== V.page) return;
+    hi.width = off.width; hi.height = off.height;
+    hi.style.width = w + 'px'; hi.style.height = h + 'px';
+    hi.getContext('2d').drawImage(off, 0, 0);
+    hi.style.display = 'block';
   };
 
   V.goTo = function(n){
@@ -2950,6 +3012,7 @@ function createViewer(opts){
     function schedule(){
       if(rafPending) return;
       rafPending = true;
+      V.clearHires();
       requestAnimationFrame(() => { V.applyZoom(); rafPending = false; });
     }
 
@@ -3021,6 +3084,7 @@ function createViewer(opts){
           const p = pointers[remaining[0]];
           startPan = {x: V.zoom.panX - p.x, y: V.zoom.panY - p.y};
         }
+        if(!remaining.length && evt !== 'pointerleave') V.scheduleHires();
       });
     });
   })();
@@ -3032,8 +3096,7 @@ function createViewer(opts){
    VIEWER INSTANCES
    ========================================================================= */
 const DV = createViewer({
-  vpId: 'drawingsViewport', canvasId: 'drawingCanvas', hintId: 'zoomHint',
-  ignoreSelector: '#counterPanel',
+  vpId: 'drawingsViewport', canvasId: 'drawingCanvas', hiresId: 'drawingHires',
   onRendered: (v) => {
     document.getElementById('btnPageJump').textContent = 'Page ' + v.page + ' / ' + v.count;
     document.getElementById('btnPagePrev').disabled = v.page <= 1;
@@ -3045,7 +3108,7 @@ const DV = createViewer({
 });
 
 const CV = createViewer({
-  vpId: 'cutViewport', canvasId: 'cutCanvas', hintId: 'cutZoomHint',
+  vpId: 'cutViewport', canvasId: 'cutCanvas', hiresId: 'cutHires', hintId: 'cutZoomHint',
   onRendered: (v) => {
     document.getElementById('cutPageLabel').textContent = 'Page ' + v.page + ' / ' + v.count;
     document.getElementById('btnCutPrev').disabled = v.page <= 1;
@@ -3053,6 +3116,17 @@ const CV = createViewer({
     if(AppState.current && AppState.current.kind === 'cutlist') persistFile(AppState.current.name);
     renderCutList();
   }
+});
+
+// Turning the tablet changes the space the sheet fits, and the sheet now
+// fills it edge to edge, so draw it again once the resize settles.
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if(document.getElementById('screen-drawings').classList.contains('active')) DV.render();
+    if(document.getElementById('screen-cutlist').classList.contains('active')) CV.render();
+  }, 250);
 });
 
 document.getElementById('btnCutPrev').addEventListener('click', () => CV.goTo(CV.page - 1));
@@ -3115,7 +3189,9 @@ function updateCounterPanel(){
   const issues = AppState.issuesByKey[issueKey(name, entry.mark || entry.label)] || [];
   const ib = document.getElementById('cpIssue');
   ib.classList.toggle('has-issue', issues.length > 0);
-  ib.innerHTML = '&#9873; ' + (issues.length ? issues.length + ' issue' + (issues.length === 1 ? '' : 's') + ' noted' : 'Note an issue');
+  // Just the flag in the bar; the count when there are issues.
+  ib.innerHTML = '&#9873;' + (issues.length ? ' ' + issues.length : '');
+  ib.title = issues.length ? issues.length + ' issue' + (issues.length === 1 ? '' : 's') + ' noted' : 'Note an issue';
 }
 
 document.getElementById('cpPlus').addEventListener('click', () => {

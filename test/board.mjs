@@ -12,6 +12,8 @@ import { fileURLToPath } from 'url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const html = fs.readFileSync(path.join(ROOT, 'operations-board.html'), 'utf8');
+// The board runs the app's own parser, fetched from the same site.
+const appHtml = fs.readFileSync(path.join(ROOT, 'structural-checklist.html'), 'utf8');
 
 let failures = 0;
 function check(label, actual, expected){
@@ -53,12 +55,27 @@ const dom = new JSDOM(html, {
     w.localStorage.setItem('ssc_worker_url', 'https://w.test');
     w.localStorage.setItem('ssc_app_key', 'k');
     w.CSS = { escape: s => String(s).replace(/"/g, '\\"') };
+    // pdf.js: every file reads as two pages with no text layer, so each
+    // drawing file indexes as "Page 1", "Page 2" (qty 1) and a cut list as
+    // no rows.
+    w.pdfjsLib = { GlobalWorkerOptions: {}, getDocument: () => ({ promise: Promise.resolve({
+      numPages: 2,
+      getMetadata: async () => ({ info: {} }),
+      getPage: async () => ({ rotate: 0,
+        getViewport: () => ({ width: 800, height: 600, convertToViewportPoint: (x, y) => [x, y] }),
+        getTextContent: async () => ({ items: [] }) })
+    }) }) };
     w.fetch = async (url, opts) => {
       url = decodeURIComponent(String(url));
-      calls.push({ url, method: (opts && opts.method) || 'GET' });
+      calls.push({ url, method: (opts && opts.method) || 'GET', body: opts && opts.body });
       const json = b => ({ ok: true, json: async () => b, text: async () => JSON.stringify(b) });
+      if(url.endsWith('structural-checklist.html')) return { ok: true, text: async () => appHtml };
       if(url.includes('/api/reports/')) return json(REPORT);
+      if(url.includes('/api/users/me')) return json({ email: 'app@austruss.com.au' });
+      if(url.includes('/versions')) return json({ data: [{ id: 31, createdAt: '2026-12-01T00:00:00Z', createdBy: { email: 'designer@austruss.com.au' } }] });
+      if(url.includes('/download')) return { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
       if(url.includes('/attachments')) return json(ATTACH);
+      if(opts && opts.method === 'POST') return { ok: true, text: async () => '' };
       if(url.includes('ss_files_latest')) return json(FILES.filter(f => url.includes('"' + f.work_order_id + '"')));
       if(url.includes('ss_counts_latest')) return json(COUNTS.filter(f => url.includes('"' + f.work_order_id + '"')));
       if(url.includes('ss_issues')) return json(ISSUES);
@@ -69,19 +86,33 @@ const dom = new JSDOM(html, {
 const w = dom.window, d = w.document;
 const errors = [];
 w.addEventListener('error', e => errors.push(e.message));
-await new Promise(r => setTimeout(r, 150));
+// Long enough for the first load and the scan of unread files.
+await new Promise(r => setTimeout(r, 400));
 const click = el => el.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+
+console.log('\nboard: scanning files nobody has opened');
+const posts = calls.filter(c => c.method === 'POST').map(c => ({ url: c.url, rows: JSON.parse(c.body) }));
+check('only ss_files is ever written', posts.every(p => p.url.includes('/rest/v1/ss_files')), true);
+const scanned = posts.flatMap(p => p.rows).map(r => [r.work_order_id, r.file_name, r.kind, r.items.length, r.source_id, r.device]);
+check('each unread file recorded once, from its clean version, as the board',
+  scanned, [
+    ['W-1', 'GIRDERS.pdf', 'drawings', 2, '31', 'board'],
+    ['W-2', 'CUT LENGTHS.pdf', 'cutlist', 0, '31', 'board'],
+    ['W-2', 'DRAWINGS.pdf', 'drawings', 2, '31', 'board'],
+    ['W-2', 'GIRDERS.pdf', 'drawings', 2, '31', 'board']]);
+check('files already read by a tablet are left alone',
+  scanned.some(r => r[0] === 'W-1' && r[1] !== 'GIRDERS.pdf'), false);
+check('generated files (Cover Page) are never read', scanned.some(r => /Cover Page/.test(r[1])), false);
 
 console.log('\nboard: jobs and totals');
 check('completed jobs are left off', [...d.querySelectorAll('.job')].map(j => j.dataset.wo), ['W-1', 'W-2']);
 const bars = wo => [...d.querySelectorAll('.job[data-wo="' + wo + '"] .bar .txt')].map(t => t.textContent);
-check('each stage totals pieces, a count capped at its qty',
-  bars('W-1'), ['5 / 5 pcs · 100%', '2 / 3 pcs · 67%', '0 / 3 pcs · 0%', '2 / 3 pcs · 67%']);
-check('a job nobody has opened shows dashes', bars('W-2'), ['—', '—', '—', '—']);
+check('each stage totals pieces, a count capped at its qty, scanned files included',
+  bars('W-1'), ['5 / 5 pcs · 100%', '2 / 5 pcs · 40%', '0 / 5 pcs · 0%', '2 / 5 pcs · 40%']);
+check('a job nobody has opened still shows its totals', bars('W-2'), ['—', '0 / 4 pcs · 0%', '0 / 4 pcs · 0%', '0 / 4 pcs · 0%']);
 check('issues are flagged on the job', d.querySelector('.job[data-wo="W-1"] .flag').textContent.trim(), '⚑ 1 issue');
 check('chips count jobs by status', [...d.querySelectorAll('#chips button')].map(b => b.textContent),
   ['All2', 'Not started1', 'In progress1', 'Fabricated0']);
-check('only reads, never writes', calls.filter(c => c.method !== 'GET').length, 0);
 
 console.log('\nboard: filters');
 click(d.querySelector('#chips button[data-f="notstarted"]'));
@@ -97,14 +128,22 @@ click(d.querySelector('.job[data-wo="W-1"] .job-row'));
 await new Promise(r => setTimeout(r, 50));
 const rows = [...d.querySelectorAll('.job[data-wo="W-1"] .detail table')].map(t =>
   [...t.querySelectorAll('tbody tr')].map(r => [...r.querySelectorAll('td.c')].map(c => c.textContent)));
-check('cut list and drawing tables, a cell per stage', rows, [[['4 / 4'], ['1 / 1']], [['2 / 2', '0 / 2', '2 / 2'], ['0 / 1', '0 / 1', '0 / 1']]]);
-check('files nobody has opened are listed, generated ones not',
-  [...d.querySelectorAll('.job[data-wo="W-1"] .unopened li')].map(l => l.textContent), ['GIRDERS · drawings']);
+check('cut list and drawing tables, a cell per stage', rows,
+  [[['4 / 4'], ['1 / 1']], [['2 / 2', '0 / 2', '2 / 2'], ['0 / 1', '0 / 1', '0 / 1']], [['0 / 1', '0 / 1', '0 / 1'], ['0 / 1', '0 / 1', '0 / 1']]]);
+check('once scanned, nothing is listed as unread',
+  [...d.querySelectorAll('.job[data-wo="W-1"] .unopened li')].length, 0);
 d.getElementById('onlyOpen').checked = true;
 d.getElementById('onlyOpen').dispatchEvent(new w.Event('change'));
 await new Promise(r => setTimeout(r, 50));
 check('Only outstanding hides finished items',
-  [...d.querySelectorAll('.job[data-wo="W-1"] .detail table tbody tr td b')].map(b => b.textContent), ['C1', 'B2']);
+  [...d.querySelectorAll('.job[data-wo="W-1"] .detail table tbody tr td b')].map(b => b.textContent), ['C1', 'B2', 'Page 1', 'Page 2']);
+
+console.log('\nboard: a second load reads nothing again');
+FILES.push(...posts.flatMap(p => p.rows));
+const before = calls.filter(c => c.method === 'POST').length;
+click(d.getElementById('btnRefresh'));
+await new Promise(r => setTimeout(r, 300));
+check('no file is read twice', calls.filter(c => c.method === 'POST').length - before, 0);
 
 console.log('\nboard: relTime');
 const now = new w.Date('2026-12-15T05:00:00Z');

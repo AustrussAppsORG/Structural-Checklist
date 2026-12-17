@@ -32,7 +32,9 @@ const filter = args.filter(a => !a.startsWith('--'))[0] || '';
    Extract the parser half of the app's inline JS.
    Everything before the "APP STATE" banner is pure logic with no DOM in it;
    everything after touches document/localStorage and belongs to test/ui.mjs.
-   If that banner is ever renamed, this is the one line to update.
+   If that banner is ever renamed, update the marker here and
+   APP_STATE_MARKER in operations-board.html, which loads the same part to
+   read files nobody has opened.
    ------------------------------------------------------------------------- */
 function loadParsers(){
   const src = fs.readFileSync(APP, 'utf8');

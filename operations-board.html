@@ -13,11 +13,12 @@
   - Progress: Supabase ss_files_latest (what each file holds, written when a
     tablet first opens it) and ss_counts_latest (every count, written on each
     tap). Supabase sends CORS headers, so it's called direct.
-  - Writes nothing anywhere.
-
-  A file only has totals once a tablet has opened it, so a job's bars cover
-  the files opened so far; the detail view lists files nobody has opened yet.
+  - Writes nothing except ss_files: files nobody has opened on a tablet yet
+    are read here (see SCAN), so every job shows its totals from the start.
+    Counts are only ever written by the tablets.
 -->
+<!-- pdf.js, the same build as the app, for reading files nobody has opened. -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <style>
   :root{
     --orange:#F26B22;
@@ -52,6 +53,7 @@
   .head-row{display:flex;align-items:center;gap:16px;padding:12px 24px;flex-wrap:wrap;}
   .head-row h1{margin:0;font-size:19px;font-weight:800;letter-spacing:.2px;}
   .head-row .sub{color:#C9C5C0;font-size:12.5px;font-weight:600;}
+  .head-row .scan{color:#FFD2B8;}
   .grow{flex:1;}
   .head-btn{
     min-height:38px;padding:0 14px;border-radius:10px;
@@ -160,6 +162,7 @@
     <div>
       <h1>Structural Operations Board</h1>
       <div class="sub" id="updated">Loading&hellip;</div>
+      <div class="sub scan" id="scanStatus"></div>
     </div>
     <div class="grow"></div>
     <a class="head-btn" href="structural-checklist.html" style="display:inline-flex;align-items:center;text-decoration:none;">Open checklist app</a>
@@ -203,9 +206,6 @@
    ========================================================================= */
 const CONFIG = {
   REPORT_ID: '4428779186245508',
-  EXCLUDED_ATTACHMENT_RE: /^(Cover Page|Pack Label|Mapping)|DETAILER[\s_\-]*REPORT/i,
-  IN_PROGRESS_ATTACHMENT_RE: /^IN PROGRESS[: ]/i,
-  CUTLIST_NAME_RE: /CUT[\s_\-]*LENGTHS?|JOB[\s_\-]*INFO[\s_\-]*FILE/i,
   REFRESH_MS: 2 * 60 * 1000
 };
 const SUPABASE_URL = 'https://vrhapkrtbxcccmbnjkco.supabase.co';
@@ -273,14 +273,6 @@ function relTime(iso, now){
   return d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' });
 }
 
-function classifyAttachments(attachments){
-  return (attachments || [])
-    .filter(a => /\.pdf$/i.test(a.name || '') || /pdf/i.test(a.mimeType || ''))
-    .filter(a => !CONFIG.EXCLUDED_ATTACHMENT_RE.test(a.name || ''))
-    .filter(a => !CONFIG.IN_PROGRESS_ATTACHMENT_RE.test(a.name || ''))
-    .map(a => ({ id: a.id, name: a.name, kind: CONFIG.CUTLIST_NAME_RE.test(a.name) ? 'cutlist' : 'drawings' }));
-}
-
 /* =========================================================================
    DATA
    ========================================================================= */
@@ -345,7 +337,7 @@ async function forJobs(wos, build){
 /* =========================================================================
    UI
    ========================================================================= */
-const State = { jobs: [], progress: {}, issues: {}, filter: 'all', term: '', open: new Set(), attachments: {}, loadedAt: null };
+const State = { jobs: [], progress: {}, issues: {}, filesByJob: {}, countsByJob: {}, filter: 'all', term: '', open: new Set(), attachments: {}, loadedAt: null };
 
 function escapeHtml(s){
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
@@ -368,12 +360,15 @@ async function load(){
     State.jobs = jobs;
     State.progress = {};
     State.issues = {};
+    State.filesByJob = f;
+    State.countsByJob = c;
     jobs.forEach(j => {
       State.progress[j.workOrderId] = jobProgress(f[j.workOrderId] || [], c[j.workOrderId] || []);
       State.issues[j.workOrderId] = iss[j.workOrderId] || [];
     });
     State.loadedAt = new Date();
     render();
+    scanUnread();
   }catch(e){
     document.getElementById('error').innerHTML = '<div class="err">Couldn’t load the board: ' + escapeHtml(e.message) + '</div>';
     if(!State.jobs.length) document.getElementById('jobs').innerHTML = '<div class="empty">No data.</div>';
@@ -509,15 +504,132 @@ async function renderDetail(j){
   // Files on the row nobody has opened: their items aren't in the totals.
   try{
     if(!State.attachments[j.workOrderId]){
-      const data = await ssGet('/sheets/' + j.sheetId + '/rows/' + j.rowId + '/attachments?includeAll=true');
-      State.attachments[j.workOrderId] = classifyAttachments((data.data || []).filter(a => a.attachmentType === 'FILE'));
+      State.attachments[j.workOrderId] = await jobAttachments(j);
     }
     const read = new Set(p.files.map(f => f.name));
     const missing = State.attachments[j.workOrderId].filter(a => !read.has(a.name));
     const box = host.querySelector('.unopened');
-    if(box && missing.length) box.innerHTML = '<b>Not opened on a tablet yet</b> (not in the totals):<ul>' +
+    if(box && missing.length) box.innerHTML = '<b>Not read yet</b> (not in the totals' + (Scan.running ? '; being read now' : '') + '):<ul>' +
       missing.map(a => '<li>' + escapeHtml(a.name.replace(/\.pdf$/i, '')) + ' &middot; ' + (a.kind === 'cutlist' ? 'cut list' : 'drawings') + '</li>').join('') + '</ul>';
   }catch(e){ /* the list of unopened files is a nice-to-have */ }
+}
+
+/* =========================================================================
+   SCAN — read the files nobody has opened on a tablet, so every job has its
+   item totals without anyone opening it first. Each file is read once by
+   whichever PC opens the board, and recorded in ss_files exactly as a tablet
+   would record it, so the tablets and the board agree on every item key.
+
+   The parser is NOT copied here. The board fetches the checklist app from the
+   same site and runs the part above its APP STATE banner (DOM-free: parsing,
+   Smartsheet and Supabase helpers), the same way test/parsers.mjs does. A
+   parser fix in the app is a parser fix here.
+   ========================================================================= */
+const APP_STATE_MARKER = '/* =========================================================================\n   APP STATE';
+let appLib = null;
+async function loadAppLib(){
+  if(appLib) return appLib;
+  const src = await (await fetch('structural-checklist.html', { cache: 'no-cache' })).text();
+  const script = src.split('<script>')[1] || '';
+  const idx = script.indexOf(APP_STATE_MARKER);
+  if(idx === -1) throw new Error('could not find the parser in the checklist app');
+  const fn = new Function(script.slice(0, idx) + `
+    return { CONFIG, ssGet, loadPdf, extractCutList, buildDrawingIndex, fileItemsSummary,
+             getRowAttachments, getAttachmentVersions, downloadAttachmentBytes,
+             classifyAttachments, pickWorkingVersion, parseMarkupKeywords, sbInsert };`);
+  appLib = fn();
+  return appLib;
+}
+
+async function jobAttachments(j){
+  const lib = await loadAppLib();
+  return lib.classifyAttachments(await lib.getRowAttachments(j.sheetId, j.rowId));
+}
+
+// The clean version a tablet would count on: never one of the app's old
+// marked-up uploads (same rules as the app's loadWorkingBytes, minus the
+// keep-or-switch question, which only an operator can answer).
+async function cleanVersionBytes(lib, j, att, email){
+  let versions = [];
+  try{ versions = await lib.getAttachmentVersions(j.sheetId, att.id); }catch(e){}
+  let pick = versions.length && email ? lib.pickWorkingVersion(versions, email, null) : null;
+  const readNote = async bytes => {
+    const pdf = await lib.loadPdf(bytes.slice(0));
+    const meta = await pdf.getMetadata().catch(() => null);
+    return lib.parseMarkupKeywords(meta && meta.info && meta.info.Keywords);
+  };
+  if(pick && pick.lastApp){
+    try{ pick = lib.pickWorkingVersion(versions, email, await readNote(await lib.downloadAttachmentBytes(j.sheetId, pick.lastApp.id))); }catch(e){}
+  }
+  let id = pick && pick.base ? pick.base.id : att.id;
+  let bytes = await lib.downloadAttachmentBytes(j.sheetId, id);
+  // Safety net, as in the app: a markup's note leads back to its clean source.
+  const note = await readNote(bytes).catch(() => null);
+  if(note && note.sourceId && String(note.sourceId) !== String(id)){
+    id = note.sourceId;
+    bytes = await lib.downloadAttachmentBytes(j.sheetId, id);
+  }
+  return { id, bytes };
+}
+
+async function scanFile(lib, j, att, email){
+  const { id, bytes } = await cleanVersionBytes(lib, j, att, email);
+  const pdf = await lib.loadPdf(bytes.slice(0));
+  let parsed;
+  if(att.kind === 'cutlist'){
+    const { rows } = await lib.extractCutList(pdf);
+    parsed = { kind: 'cutlist', rows };
+  } else {
+    parsed = { kind: 'drawings', pages: await lib.buildDrawingIndex(pdf) };
+  }
+  const row = { work_order_id: j.workOrderId, row_id: String(j.rowId), file_name: att.name, kind: parsed.kind,
+    items: lib.fileItemsSummary(parsed), source_id: String(id), skip_id: null, device: 'board' };
+  await lib.sbInsert('ss_files', [row]);
+  return row;
+}
+
+const Scan = { running: false, done: 0, total: 0, failed: 0 };
+function showScan(){
+  const el = document.getElementById('scanStatus');
+  if(Scan.running) el.textContent = 'Reading files nobody has opened yet: ' + Scan.done + ' of ' + Scan.total + '\u2026';
+  else el.textContent = Scan.failed ? Scan.failed + ' file' + (Scan.failed === 1 ? '' : 's') + ' couldn\u2019t be read; will try again next refresh' : '';
+}
+
+async function scanUnread(){
+  if(Scan.running) return;
+  Scan.running = true; Scan.done = 0; Scan.total = 0; Scan.failed = 0;
+  try{
+    const lib = await loadAppLib();
+    const me = await lib.ssGet('/users/me').catch(() => ({}));
+    const email = me.email || '';
+    // Every job's file list first, so the count shown is the real total.
+    const todo = [];
+    for(const j of State.jobs){
+      let atts;
+      try{ atts = State.attachments[j.workOrderId] || await jobAttachments(j); }catch(e){ continue; }
+      State.attachments[j.workOrderId] = atts;
+      const read = new Set((State.filesByJob[j.workOrderId] || []).map(f => f.file_name));
+      atts.filter(a => !read.has(a.name)).forEach(a => todo.push({ j, a }));
+    }
+    Scan.total = todo.length;
+    showScan();
+    // One at a time: gentle on Smartsheet's rate limit and the PC.
+    for(const { j, a } of todo){
+      try{
+        const row = await scanFile(lib, j, a, email);
+        (State.filesByJob[j.workOrderId] = State.filesByJob[j.workOrderId] || []).push(row);
+        State.progress[j.workOrderId] = jobProgress(State.filesByJob[j.workOrderId], State.countsByJob[j.workOrderId] || []);
+        render();
+      }catch(e){ Scan.failed++; console.error('Could not read ' + a.name, e); }
+      Scan.done++;
+      showScan();
+    }
+  }catch(e){
+    console.error(e);
+  }finally{
+    Scan.running = false;
+    showScan();
+  }
 }
 
 document.getElementById('search').addEventListener('input', e => { State.term = e.target.value; render(); });

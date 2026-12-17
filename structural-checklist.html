@@ -1141,6 +1141,16 @@ function fileItemsSummary(parsed){
     lengthMm: p.lengthMm || null, weightKg: p.weightKg || null }));
 }
 
+// Postgres jsonb hands objects back with their keys reordered, so compare
+// with keys sorted; a plain JSON.stringify would call every file changed and
+// record it again on every open.
+function canonicalJson(v){
+  if(Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if(v && typeof v === 'object') return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';
+  return JSON.stringify(v === undefined ? null : v);
+}
+function sameJson(a, b){ return canonicalJson(a) === canonicalJson(b); }
+
 function deviceId(){
   let d = localStorage.getItem('ssc_device');
   if(!d){ d = 'tab-' + Math.random().toString(36).slice(2, 10); localStorage.setItem('ssc_device', d); }
@@ -1873,8 +1883,8 @@ function recordFile(name){
     source_id: src.sourceId != null ? String(src.sourceId) : null,
     skip_id: src.skipId != null ? String(src.skipId) : null };
   const was = AppState.serverFiles[name];
-  if(was && was.kind === row.kind && was.source_id === row.source_id && was.skip_id === row.skip_id &&
-     JSON.stringify(was.items) === JSON.stringify(row.items)) return;
+  if(was && was.kind === row.kind && (was.source_id || null) === row.source_id && (was.skip_id || null) === row.skip_id &&
+     sameJson(was.items, row.items)) return;
   AppState.serverFiles[name] = row;
   queueRows('ss_files', [Object.assign({ device: deviceId() }, row)]);
 }
